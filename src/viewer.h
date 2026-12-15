@@ -13,6 +13,7 @@
 #include "gpu_device.h"
 #include "camera.h"
 #include "model_renderer.h"
+#include "native_menu.h"
 #include "settings.h"
 #include "step_model.h"
 
@@ -172,6 +173,11 @@ struct viewer : gpu_window
     // settings dialog, Revert goes back to how things were when it was opened
     bool settings_open{ false };
     settings_t settings_snapshot;
+
+    ui_menu::native_menu menu_bar;
+    bool open_background_popup{ false };
+    ui_menu::menu_bar_spec build_menu_spec() const;
+    void handle_menu_command(int cmd_id);
 
     void open_settings();
     void revert_settings();

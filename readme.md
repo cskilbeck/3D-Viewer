@@ -84,7 +84,8 @@ Mesh formats have no CAD edges, so the sharp ones (where the surface bends by mo
 | Space | Reset view (isometric, whole model) |
 | I | Isolate the selection (hide everything else) / Unisolate (show everything) |
 | Esc | Quit |
-| Ctrl+O | Open |
+| Ctrl+O / Cmd+O | Open |
+| Ctrl+, / Cmd+, | Settings |
 
 A file can also be dropped on the window or passed on the command line. With **Reuse window** on (Settings > General, the default) opening a file while 3D Viewer is already running opens it in that window instead of starting another. File > Open Recent has the last 10.
 
@@ -92,7 +93,7 @@ Rotation is turntable (Z stays up) by default, trackball (free rotation) is in t
 
 ## Settings
 
-View > Settings... opens the settings window (shading, anti-aliasing, transparency, projection, rotation style, grid, selection tint, zoom...). Changes take effect straight away; **Revert** goes back to how things were when the window was opened and **Defaults** resets everything.
+View > Settings... (3D Viewer > Settings… on macOS) opens the settings window (shading, anti-aliasing, transparency, projection, rotation style, grid, selection tint, zoom...). Changes take effect straight away; **Revert** goes back to how things were when the window was opened and **Defaults** resets everything.
 
 Settings (and the window position) are saved in `3D-Viewer.settings` in the config directory, along with the window layout (`imgui.ini`) and, while it's running, the reuse window socket (`3D-Viewer-Active`):
 

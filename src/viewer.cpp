@@ -36,6 +36,26 @@ namespace
     // MSAA samples for each anti-aliasing setting (Off, 2x, 4x, 8x)
     int const antialiasing_samples[] = { 1, 2, 4, 8 };
 
+    enum menu_cmd_id : int
+    {
+        cmd_open = 1,
+        cmd_close,
+        cmd_exit,
+        cmd_clear_recent,
+        cmd_fit,
+        cmd_reset_view,
+        cmd_isolate,
+        cmd_show_edges,
+        cmd_show_grid,
+        cmd_show_axes,
+        cmd_view_toolbar,
+        cmd_view_tree,
+        cmd_view_info,
+        cmd_settings,
+        cmd_background,
+        cmd_recent_base = 100
+    };
+
     int samples_for(int antialiasing)
     {
         return antialiasing_samples[std::clamp(antialiasing, 0, (int)std::size(antialiasing_samples) - 1)];
@@ -577,8 +597,13 @@ void viewer::handle_shortcuts()
     if(ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         set_should_close();
     }
-    if(ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
-        file_open();
+    if(!menu_bar.is_native()) {
+        if(ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
+            file_open();
+        }
+        if(ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Comma)) {
+            open_settings();
+        }
     }
     if(!io.KeyCtrl && !io.KeyAlt && !io.KeySuper && !io.KeyShift) {
         if(ImGui::IsKeyPressed(ImGuiKey_F, false)) {
@@ -624,6 +649,7 @@ void viewer::add_recent_file(std::filesystem::path const &path)
 void viewer::on_closed()
 {
     cancel_drag();
+    menu_bar.shutdown();
     if(listening) {
         single_instance::stop_listening();
         listening = false;
@@ -772,6 +798,8 @@ bool viewer::on_init()
     }
     load_settings(path);
     settings_loaded = true;
+
+    menu_bar.init(window, build_menu_spec());
 
     return true;
 }
@@ -1351,6 +1379,135 @@ void viewer::loading_window_ui()
 
 //////////////////////////////////////////////////////////////////////
 
+ui_menu::menu_bar_spec viewer::build_menu_spec() const
+{
+    using ui_menu::item;
+    ui_menu::menu_bar_spec spec{};
+    spec.app_name = app_friendly_name;
+    spec.preferences_cmd_id = cmd_settings;
+    spec.quit_cmd_id = cmd_exit;
+
+    bool const has_model = model != nullptr;
+
+    std::vector<item> recent_items;
+    if(!settings.recent_files.empty()) {
+        for(size_t i = 0; i < settings.recent_files.size(); ++i) {
+            std::string const &name = settings.recent_files[i];
+            std::filesystem::path path(std::u8string(name.begin(), name.end()));
+            std::u8string filename = path.filename().u8string();
+            recent_items.push_back(
+                item::make_action(cmd_recent_base + static_cast<int>(i), std::string(filename.begin(), filename.end()), "", true, false, name));
+        }
+        recent_items.push_back(item::make_separator());
+        recent_items.push_back(item::make_action(cmd_clear_recent, "Clear Recent"));
+    }
+
+    std::vector<item> file_items;
+    file_items.push_back(item::make_action(cmd_open, "Open", "Ctrl+O"));
+    file_items.push_back(item::make_submenu("Open Recent", std::move(recent_items), !settings.recent_files.empty()));
+    file_items.push_back(item::make_action(cmd_close, "Close", "", has_model));
+    file_items.push_back(item::make_separator());
+    file_items.push_back(item::make_action(cmd_exit, "Exit", "Esc", true, true));
+
+    std::vector<item> view_items;
+    view_items.push_back(item::make_action(cmd_fit, "Fit to window", "F", has_model));
+    view_items.push_back(item::make_action(cmd_reset_view, "Reset view", "Space", has_model));
+    view_items.push_back(item::make_action(cmd_isolate, isolated ? "Unisolate" : "Isolate", "I", has_model && (isolated || selected_node >= 0)));
+    view_items.push_back(item::make_checkbox(cmd_show_edges, "Edges", settings.show_edges, "E"));
+    view_items.push_back(item::make_checkbox(cmd_show_grid, "Grid", settings.show_grid, "G"));
+    view_items.push_back(item::make_checkbox(cmd_show_axes, "Axes", settings.show_axes, "X"));
+    view_items.push_back(item::make_separator());
+    view_items.push_back(item::make_checkbox(cmd_view_toolbar, "Toolbar", settings.view_toolbar));
+    view_items.push_back(item::make_checkbox(cmd_view_tree, "Tree", settings.view_tree));
+    view_items.push_back(item::make_checkbox(cmd_view_info, "Info", settings.view_info));
+    view_items.push_back(item::make_action(cmd_settings, "Settings...", "Ctrl+,", true, true));
+    view_items.push_back(
+        item::make_color(cmd_background, "Background...", settings.background_color.r, settings.background_color.g, settings.background_color.b));
+
+    spec.menus.push_back(item::make_submenu("File", std::move(file_items)));
+    spec.menus.push_back(item::make_submenu("View", std::move(view_items)));
+    return spec;
+}
+
+//////////////////////////////////////////////////////////////////////
+
+void viewer::handle_menu_command(int cmd_id)
+{
+    set_active();
+    if(cmd_id >= cmd_recent_base) {
+        size_t idx = static_cast<size_t>(cmd_id - cmd_recent_base);
+        if(idx < settings.recent_files.size()) {
+            std::string const &name = settings.recent_files[idx];
+            open_file(std::filesystem::path(std::u8string(name.begin(), name.end())));
+        }
+        return;
+    }
+    switch(cmd_id) {
+    case cmd_open:
+        file_open();
+        break;
+    case cmd_clear_recent:
+        settings.recent_files.clear();
+        save_settings(settings_path());
+        break;
+    case cmd_close:
+        if(model != nullptr) {
+            cancel_drag();
+            select_node(-1, false);
+            isolated = false;
+            model.reset();
+            renderer.clear_model();
+        }
+        break;
+    case cmd_exit:
+        set_should_close();
+        break;
+    case cmd_fit:
+        if(model != nullptr) {
+            fit_to_view();
+        }
+        break;
+    case cmd_reset_view:
+        if(model != nullptr) {
+            reset_view();
+        }
+        break;
+    case cmd_isolate:
+        if(model != nullptr && (isolated || selected_node >= 0)) {
+            toggle_isolate();
+        }
+        break;
+    case cmd_show_edges:
+        settings.show_edges = !settings.show_edges;
+        break;
+    case cmd_show_grid:
+        settings.show_grid = !settings.show_grid;
+        break;
+    case cmd_show_axes:
+        settings.show_axes = !settings.show_axes;
+        break;
+    case cmd_view_toolbar:
+        settings.view_toolbar = !settings.view_toolbar;
+        break;
+    case cmd_view_tree:
+        settings.view_tree = !settings.view_tree;
+        break;
+    case cmd_view_info:
+        settings.view_info = !settings.view_info;
+        break;
+    case cmd_settings:
+        open_settings();
+        break;
+    case cmd_background:
+        open_background_popup = true;
+        break;
+    default:
+        break;
+    }
+}
+
+//////////////////////////////////////////////////////////////////////
+
 void viewer::ui()
 {
     auto is_active = [] {
@@ -1373,98 +1530,13 @@ void viewer::ui()
         set_active();
     }
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    if(ImGui::BeginMainMenuBar()) {
-        if(ImGui::BeginMenu("File")) {
-            if(ImGui::MenuItem("Open", "Ctrl-O", nullptr)) {
-                file_open();
-            }
-            if(ImGui::BeginMenu("Open Recent", !settings.recent_files.empty())) {
-                std::string to_open;
-                for(size_t i = 0; i < settings.recent_files.size(); ++i) {
-                    std::string const &name = settings.recent_files[i];
-                    std::filesystem::path path(std::u8string(name.begin(), name.end()));
-                    std::u8string filename = path.filename().u8string();
-                    ImGui::PushID((int)i);
-                    if(ImGui::MenuItem(std::string(filename.begin(), filename.end()).c_str())) {
-                        to_open = name;
-                    }
-                    ImGui::SetItemTooltip("%s", name.c_str());
-                    ImGui::PopID();
-                }
-                ImGui::Separator();
-                if(ImGui::MenuItem("Clear Recent")) {
-                    settings.recent_files.clear();
-                    save_settings(settings_path());
-                }
-                ImGui::EndMenu();
-                if(!to_open.empty()) {
-                    open_file(std::filesystem::path(std::u8string(to_open.begin(), to_open.end())));
-                }
-            }
-            if(ImGui::MenuItem("Close", nullptr, nullptr, model != nullptr)) {
-                cancel_drag();
-                select_node(-1, false);
-                isolated = false;
-                model.reset();
-                renderer.clear_model();
-            }
-            ImGui::Separator();
-            if(ImGui::MenuItem("Exit", "Esc", nullptr)) {
-                set_should_close();
-            }
-            ImGui::EndMenu();
-        }
-        if(ImGui::BeginMenu("View")) {
-            if(ImGui::MenuItem("Fit to window", "F", nullptr, model != nullptr)) {
-                fit_to_view();
-            }
-            if(ImGui::MenuItem("Reset view", "Space", nullptr, model != nullptr)) {
-                reset_view();
-            }
-            if(ImGui::MenuItem(isolated ? "Unisolate" : "Isolate", "I", nullptr, model != nullptr && (isolated || selected_node >= 0))) {
-                toggle_isolate();
-            }
-            ImGui::MenuItem("Edges", "E", &settings.show_edges);
-            ImGui::MenuItem("Grid", "G", &settings.show_grid);
-            ImGui::MenuItem("Axes", "X", &settings.show_axes);
-            ImGui::Separator();
-            ImGui::MenuItem("Toolbar", "", &settings.view_toolbar);
-            ImGui::MenuItem("Tree", "", &settings.view_tree);
-            ImGui::MenuItem("Info", "", &settings.view_info);
-            if(ImGui::MenuItem("Settings...", nullptr, nullptr)) {
-                open_settings();
-            }
-
-            // Background color
-            ImVec2 pos = ImGui::GetCursorScreenPos();
-            if(ImGui::Selectable("Background", false, ImGuiSelectableFlags_DontClosePopups)) {
-                ImGui::OpenPopup("BackgroundColorPickerPopup");
-            }
-            float boxSize = ImGui::GetFontSize();
-            float posX = pos.x + ImGui::GetItemRectSize().x - boxSize - ImGui::GetStyle().ItemSpacing.x;
-            ImGui::SetCursorScreenPos(ImVec2(posX, pos.y));
-            ImGui::ColorButton("##bgcolor_btn",
-                               { settings.background_color.r, settings.background_color.g, settings.background_color.b, 1.0f },
-                               ImGuiColorEditFlags_NoAlpha,
-                               ImVec2(boxSize, boxSize));
-            if(ImGui::BeginPopup("BackgroundColorPickerPopup")) {
-                ImGui::ColorPicker3("##bgcolor_picker", (float *)settings.background_color, ImGuiColorEditFlags_NoAlpha);
-                ImGui::EndPopup();
-            }
-            ImGui::EndMenu();
-        }
-
+    if(!menu_bar.is_native()) {
+        std::string right_text;
 #if defined(_DEBUG)
-        std::string text = std::format("Frame {:07d} {:06.2f}ms {:06.2f}ms", frames, last_frame_elapsed_time * 1000.0, last_frame_cpu_time * 1000.0);
-        float text_width = ImGui::CalcTextSize(text.c_str()).x;
-        float posX = ImGui::GetWindowWidth() - text_width - ImGui::GetStyle().ItemSpacing.x;
-        ImGui::SetCursorPosX(posX);
-        ImGui::Text("%s", text.c_str());
+        right_text = std::format("Frame {:07d} {:06.2f}ms {:06.2f}ms", frames, last_frame_elapsed_time * 1000.0, last_frame_cpu_time * 1000.0);
 #endif
-        ImGui::EndMainMenuBar();
+        ui_menu::render_imgui_menu_bar(build_menu_spec(), [this](int cmd_id) { handle_menu_command(cmd_id); }, right_text);
     }
-    ImGui::PopStyleVar(1);
 
     if(settings.view_toolbar) {
         // a bar across the top of the window under the menu (like the menu bar), not a dockable window
@@ -1549,6 +1621,19 @@ void viewer::ui()
                 ImGui::SameLine();
                 ImGui::ProgressBar(load_progress, ImVec2(bar_width, 0));
             }
+#if defined(_DEBUG)
+            else if(menu_bar.is_native()) {
+                std::string text = std::format("Frame {:07d} {:06.2f}ms {:06.2f}ms", frames, last_frame_elapsed_time * 1000.0, last_frame_cpu_time * 1000.0);
+                float text_width = ImGui::CalcTextSize(text.c_str()).x;
+                ImGui::SameLine();
+                float available = ImGui::GetContentRegionAvail().x;
+                if(available > text_width) {
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + available - text_width);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(text.c_str());
+                }
+            }
+#endif
         }
         ImGui::End();
     }
@@ -1622,6 +1707,18 @@ void viewer::ui()
 
     settings_ui();
 
+    if(open_background_popup) {
+        ImGuiViewport const *main_viewport = ImGui::GetMainViewport();
+        ImVec2 view_center(main_viewport->Pos.x + viewport_xpos + viewport_width * 0.5f, main_viewport->Pos.y + viewport_ypos + viewport_height * 0.5f);
+        ImGui::SetNextWindowPos(view_center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::OpenPopup("BackgroundColorPickerPopup");
+        open_background_popup = false;
+    }
+    if(ImGui::BeginPopup("BackgroundColorPickerPopup")) {
+        ImGui::ColorPicker3("##bgcolor_picker", (float *)settings.background_color, ImGuiColorEditFlags_NoAlpha);
+        ImGui::EndPopup();
+    }
+
     if(ImGui::BeginPopupModal("Load failed", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted(load_error_popup.c_str());
         ImGui::Separator();
@@ -1638,6 +1735,11 @@ void viewer::ui()
 
 void viewer::on_render()
 {
+    int menu_cmd = 0;
+    while(menu_bar.poll_command(menu_cmd)) {
+        handle_menu_command(menu_cmd);
+    }
+
     check_loaded();
     update_listening();
 
@@ -1713,6 +1815,9 @@ void viewer::on_render()
     double t = get_time();
 
     ui();
+    if(menu_bar.is_native()) {
+        menu_bar.sync(build_menu_spec());
+    }
     update_viewport_rect();
     gpu_render();
     last_frame_cpu_time = get_time() - t;

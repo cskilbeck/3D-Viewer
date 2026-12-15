@@ -97,6 +97,8 @@ set(PROJECT_SOURCES
         model_check.h
         single_instance.cpp
         single_instance.h
+        native_menu.h
+        native_menu.cpp
         util.h
         util.cpp
         settings.cpp
@@ -104,7 +106,12 @@ set(PROJECT_SOURCES
 )
 
 if (WIN32)
-    list(APPEND PROJECT_SOURCES resources.rc)
+    list(APPEND PROJECT_SOURCES resources.rc native_menu_win32.cpp)
+elseif (APPLE)
+    list(APPEND PROJECT_SOURCES native_menu_macos.mm)
+    set_source_files_properties(native_menu_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+else ()
+    list(APPEND PROJECT_SOURCES native_menu_linux.cpp)
 endif ()
 
 add_executable(${PROJECT} ${PROJECT_SOURCES})
@@ -248,9 +255,11 @@ target_include_directories(${PROJECT} PRIVATE ${CMRC_INCLUDE_DIR})
 
 target_link_libraries(${PROJECT} PRIVATE third_party my_assets my_shaders project_options)
 
-# sockets, for reuse window
+# platform libraries (sockets + DWM dark title bar on Windows, Cocoa menus on macOS)
 if(WIN32)
-    target_link_libraries(${PROJECT} PRIVATE ws2_32)
+    target_link_libraries(${PROJECT} PRIVATE ws2_32 dwmapi)
+elseif(APPLE)
+    target_link_libraries(${PROJECT} PRIVATE "-framework Cocoa")
 endif()
 
 target_enable_ipo(${PROJECT})
