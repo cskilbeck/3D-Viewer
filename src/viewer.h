@@ -56,6 +56,7 @@ struct viewer : gpu_window
     };
 
     drag_mode dragging{ drag_mode::none };
+    int drag_button{ 0 };
     float mouse_x{};
     float mouse_y{};
     float click_x{};
@@ -63,6 +64,12 @@ struct viewer : gpu_window
     int ignore_mouse_moves{};    // switching the cursor mode can produce a bogus move or two
     float zoom_x{};              // where the (hidden) cursor is during MMB zoom
     float zoom_y{};
+
+    void cancel_drag();
+    bool is_dragging() const override
+    {
+        return dragging != drag_mode::none;
+    }
 
     // direction of the ray through a point in the viewport
     gpu::vec3 mouse_ray(float x, float y) const;
@@ -146,6 +153,14 @@ struct viewer : gpu_window
     std::string load_error;
     bool load_finished{ false };
 
+    // main thread copy of load_error shown in the "Load failed" popup
+    std::string load_error_popup;
+
+    // init progress flags so on_closed() only tears down what was actually initialized
+    bool nfd_initialized{ false };
+    bool imgui_backends_initialized{ false };
+    bool settings_loaded{ false };
+
     // declared after the things it touches so it's joined before they're destroyed
     std::jthread loader;
 
@@ -181,6 +196,7 @@ struct viewer : gpu_window
 
     void on_window_size(int w, int h) override;
     void on_window_refresh() override;
+    void on_window_focus(int focused) override;
 
     bool on_init() override;
     void on_render() override;

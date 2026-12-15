@@ -102,6 +102,7 @@ private:
                                gp_Trsf const &transform,
                                bool reversed,
                                bool flip_winding,
+                               bool mesh_only,
                                uint32_t color,
                                int material);
 };

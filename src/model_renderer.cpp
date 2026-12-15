@@ -1,6 +1,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <format>
@@ -109,6 +110,17 @@ namespace
     {
         return params.selected_parts != nullptr &&
                std::find(params.selected_parts->begin(), params.selected_parts->end(), part_index) != params.selected_parts->end();
+    }
+
+    //////////////////////////////////////////////////////////////////////
+
+    SDL_Rect clamped_scissor(model_renderer::viewport_t const &vp, uint32_t width, uint32_t height)
+    {
+        int x0 = std::clamp((int)std::floor(vp.x), 0, (int)width);
+        int y0 = std::clamp((int)std::floor(vp.y), 0, (int)height);
+        int x1 = std::clamp((int)std::ceil(vp.x + vp.w), x0, (int)width);
+        int y1 = std::clamp((int)std::ceil(vp.y + vp.h), y0, (int)height);
+        return SDL_Rect{ x0, y0, x1 - x0, y1 - y0 };
     }
 
     //////////////////////////////////////////////////////////////////////
@@ -236,7 +248,12 @@ void model_renderer::set_samples(int samples)
     release_pipelines();
     release_targets();
     sample_count = count;
-    create_pipelines();
+    if(!create_pipelines() && sample_count != SDL_GPU_SAMPLECOUNT_1) {
+        LOG_WARNING("Pipeline creation failed for {}x MSAA, falling back to no anti-aliasing", 1 << (int)sample_count);
+        release_pipelines();
+        sample_count = SDL_GPU_SAMPLECOUNT_1;
+        create_pipelines();
+    }
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -257,11 +274,12 @@ bool model_renderer::create_pipelines()
     SDL_GPUShader *pbr_frag = dev->load_shader("pbr.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, num_material_textures);
     SDL_GPUShader *fullscreen_vert = dev->load_shader("fullscreen.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0);
     SDL_GPUShader *depth_only_frag = dev->load_shader("depth_only.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 0);
+    SDL_GPUShader *alpha_depth_frag = dev->load_shader("alpha_depth.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
     SDL_GPUShader *peel_depth_frag = dev->load_shader("peel_depth.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2);
     SDL_GPUShader *composite_frag = dev->load_shader("composite.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1);
 
     bool ok = mesh_vert && mesh_frag && edge_vert && edge_frag && grid_vert && grid_frag && pbr_vert && pbr_frag;
-    bool peel_shaders = fullscreen_vert && depth_only_frag && peel_depth_frag && composite_frag;
+    bool peel_shaders = fullscreen_vert && depth_only_frag && alpha_depth_frag && peel_depth_frag && composite_frag;
     if(!peel_shaders) {
         peel_supported = false;
     }
@@ -386,6 +404,8 @@ bool model_renderer::create_pipelines()
         // the opaque depth is pushed back like the MSAA one so transparent surfaces lying on opaque ones win
         opaque_depth_pipeline = create_mesh_pipeline({ "opaque depth", false, depth_only_frag, SDL_GPU_CULLMODE_NONE, nullptr, peel_depth_format,
                                                        SDL_GPU_SAMPLECOUNT_1, SDL_GPU_COMPAREOP_GREATER_OR_EQUAL, true, true });
+        pbr_opaque_depth_pipeline = create_mesh_pipeline({ "pbr opaque depth", true, alpha_depth_frag, SDL_GPU_CULLMODE_NONE, nullptr, peel_depth_format,
+                                                           SDL_GPU_SAMPLECOUNT_1, SDL_GPU_COMPAREOP_GREATER_OR_EQUAL, true, true });
 
         // depth and color of each layer use the same vertex shader so the depths are exactly equal
         for(bool pbr : { false, true }) {
@@ -412,8 +432,13 @@ bool model_renderer::create_pipelines()
             LOG_ERROR("Can't create composite pipeline: {}", SDL_GetError());
         }
 
-        for(SDL_GPUGraphicsPipeline *pipeline :
-            { opaque_depth_pipeline, peel_depth_pipeline, pbr_peel_depth_pipeline, peel_color_pipeline, pbr_peel_color_pipeline, composite_pipeline }) {
+        for(SDL_GPUGraphicsPipeline *pipeline : { opaque_depth_pipeline,
+                                                   pbr_opaque_depth_pipeline,
+                                                   peel_depth_pipeline,
+                                                   pbr_peel_depth_pipeline,
+                                                   peel_color_pipeline,
+                                                   pbr_peel_color_pipeline,
+                                                   composite_pipeline }) {
             peel_supported = peel_supported && pipeline != nullptr;
         }
         if(!peel_supported) {
@@ -449,7 +474,7 @@ bool model_renderer::create_pipelines()
         ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         ci.depth_stencil_state.enable_depth_test = true;
-        ci.depth_stencil_state.enable_depth_write = true;
+        ci.depth_stencil_state.enable_depth_write = false;
         ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
         ci.multisample_state = multisample;
         ci.target_info = target_info;
@@ -528,6 +553,7 @@ bool model_renderer::create_pipelines()
                                   pbr_frag,
                                   fullscreen_vert,
                                   depth_only_frag,
+                                  alpha_depth_frag,
                                   peel_depth_frag,
                                   composite_frag }) {
         if(shader != nullptr) {
@@ -554,6 +580,7 @@ void model_renderer::release_pipelines()
                                                 &edge_overlay_pipeline,
                                                 &grid_pipeline,
                                                 &opaque_depth_pipeline,
+                                                &pbr_opaque_depth_pipeline,
                                                 &peel_depth_pipeline,
                                                 &pbr_peel_depth_pipeline,
                                                 &peel_color_pipeline,
@@ -798,6 +825,7 @@ void model_renderer::create_targets(uint32_t width, uint32_t height)
         msaa_texture = SDL_CreateGPUTexture(dev->gpu, &ci);
         if(msaa_texture == nullptr) {
             LOG_ERROR("Can't create MSAA target: {}", SDL_GetError());
+            return;
         }
     }
 
@@ -806,6 +834,8 @@ void model_renderer::create_targets(uint32_t width, uint32_t height)
     depth_texture = SDL_CreateGPUTexture(dev->gpu, &ci);
     if(depth_texture == nullptr) {
         LOG_ERROR("Can't create depth target: {}", SDL_GetError());
+        release_targets();
+        return;
     }
 
     target_width = width;
@@ -916,13 +946,17 @@ void model_renderer::update_sorted(SDL_GPUCommandBuffer *cmd, draw_params const 
         }
     }
     mix(realistic ? 7 : 11);
+    mix(params.orthographic ? 13 : 17);
 
-    if(sorted_valid && signature == sorted_signature && sorted_eye.x == params.eye.x && sorted_eye.y == params.eye.y && sorted_eye.z == params.eye.z) {
+    bool same_view = sorted_eye.x == params.eye.x && sorted_eye.y == params.eye.y && sorted_eye.z == params.eye.z &&
+                     (!params.orthographic || (sorted_forward.x == params.forward.x && sorted_forward.y == params.forward.y && sorted_forward.z == params.forward.z));
+    if(sorted_valid && signature == sorted_signature && same_view) {
         return;
     }
     sorted_valid = true;
     sorted_signature = signature;
     sorted_eye = params.eye;
+    sorted_forward = params.forward;
 
     std::vector<char> selected(parts.size(), 0);
     if(params.selected_parts != nullptr) {
@@ -937,7 +971,11 @@ void model_renderer::update_sorted(SDL_GPUCommandBuffer *cmd, draw_params const 
         transparent_triangle const &triangle = transparent_triangles[i];
         if(parts[triangle.part].visible) {
             gpu::vec3 d = triangle.middle - params.eye;
-            order.emplace_back(d.x * d.x + d.y * d.y + d.z * d.z, i);
+            float dist = params.orthographic ? gpu::dot(d, params.forward) : (d.x * d.x + d.y * d.y + d.z * d.z);
+            if(!std::isfinite(dist)) {
+                dist = 0.0f;
+            }
+            order.emplace_back(dist, i);
         }
     }
     std::sort(order.begin(), order.end(), [](auto const &a, auto const &b) { return a.first > b.first; });
@@ -962,6 +1000,12 @@ void model_renderer::update_sorted(SDL_GPUCommandBuffer *cmd, draw_params const 
     // cycle so the GPU can still be drawing with the old ones
     uint32_t size = (uint32_t)(sorted_indices.size() * sizeof(uint32_t));
     void *mapped = SDL_MapGPUTransferBuffer(dev->gpu, sorted_transfer_buffer, true);
+    if(mapped == nullptr) {
+        LOG_ERROR("SDL_MapGPUTransferBuffer failed for sorted transparency: {}", SDL_GetError());
+        sorted_runs.clear();
+        sorted_valid = false;
+        return;
+    }
     memcpy(mapped, sorted_indices.data(), size);
     SDL_UnmapGPUTransferBuffer(dev->gpu, sorted_transfer_buffer);
 
@@ -1082,7 +1126,10 @@ void model_renderer::render_peeled(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sw
 
     viewport_t const &viewport = params.viewport;
     SDL_GPUViewport vp{ viewport.x, viewport.y, viewport.w, viewport.h, 0.0f, 1.0f };
-    SDL_Rect scissor{ (int)viewport.x, (int)viewport.y, (int)viewport.w, (int)viewport.h };
+    SDL_Rect scissor = clamped_scissor(viewport, peel_width, peel_height);
+    if(scissor.w <= 0 || scissor.h <= 0) {
+        return;
+    }
     vertex_uniforms uniforms{ params.view, params.projection };
     SDL_GPUBufferBinding vertices{ vertex_buffer, 0 };
     SDL_GPUBufferBinding indices{ index_buffer, 0 };
@@ -1119,16 +1166,73 @@ void model_renderer::render_peeled(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sw
     {
         SDL_GPUDepthStencilTargetInfo depth = depth_target(opaque_depth_texture, true);
         SDL_GPURenderPass *pass = begin(nullptr, &depth);
-        SDL_BindGPUGraphicsPipeline(pass, opaque_depth_pipeline);
-        SDL_PushGPUVertexUniformData(cmd, 0, &uniforms, sizeof(uniforms));
         SDL_BindGPUVertexBuffers(pass, 0, &vertices, 1);
         SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        draw_visible(
-            0,
-            num_opaque_indices,
-            params.parts,
-            [](step_part const &part) { return std::pair{ part.first_index, part.num_indices }; },
-            [&](uint32_t first, uint32_t count) { SDL_DrawGPUIndexedPrimitives(pass, count, 1, first, 0, 0); });
+
+        bool has_alpha_mask = false;
+        if(realistic) {
+            for(uint32_t i = 0; i < num_opaque_batches; ++i) {
+                if(materials[batches[i].material].emissive[3] > 0.0f) {
+                    has_alpha_mask = true;
+                    break;
+                }
+            }
+        }
+
+        if(!has_alpha_mask) {
+            SDL_BindGPUGraphicsPipeline(pass, opaque_depth_pipeline);
+            SDL_PushGPUVertexUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+            draw_visible(
+                0,
+                num_opaque_indices,
+                params.parts,
+                [](step_part const &part) { return std::pair{ part.first_index, part.num_indices }; },
+                [&](uint32_t first, uint32_t count) { SDL_DrawGPUIndexedPrimitives(pass, count, 1, first, 0, 0); });
+        } else {
+            auto is_visible = [&](int part_index) { return params.parts == nullptr || (*params.parts)[part_index].visible; };
+
+            // solid opaque batches first (no texture fetches)
+            SDL_BindGPUGraphicsPipeline(pass, opaque_depth_pipeline);
+            SDL_PushGPUVertexUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+            uint32_t run_first = 0;
+            uint32_t run_count = 0;
+            auto draw_solid_run = [&]() {
+                if(run_count != 0) {
+                    SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
+                    run_count = 0;
+                }
+            };
+            for(uint32_t i = 0; i < num_opaque_batches; ++i) {
+                step_batch const &batch = batches[i];
+                if(!is_visible(batch.part) || materials[batch.material].emissive[3] > 0.0f) {
+                    continue;
+                }
+                if(run_count != 0 && batch.first_index == run_first + run_count) {
+                    run_count += batch.num_indices;
+                } else {
+                    draw_solid_run();
+                    run_first = batch.first_index;
+                    run_count = batch.num_indices;
+                }
+            }
+            draw_solid_run();
+
+            // alpha-masked opaque batches (discard cutout pixels so transparent surfaces behind them stay visible)
+            SDL_BindGPUGraphicsPipeline(pass, pbr_opaque_depth_pipeline);
+            SDL_PushGPUVertexUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+            for(uint32_t i = 0; i < num_opaque_batches; ++i) {
+                step_batch const &batch = batches[i];
+                float cutoff = materials[batch.material].emissive[3];
+                if(!is_visible(batch.part) || cutoff <= 0.0f) {
+                    continue;
+                }
+                float alpha_params[4] = { cutoff, 0, 0, 0 };
+                SDL_PushGPUFragmentUniformData(cmd, 0, alpha_params, sizeof(alpha_params));
+                SDL_GPUTextureSamplerBinding binding{ materials[batch.material].textures[0], sampler };
+                SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+                SDL_DrawGPUIndexedPrimitives(pass, batch.num_indices, 1, batch.first_index, 0, 0);
+            }
+        }
         SDL_EndGPURenderPass(pass);
     }
 
@@ -1212,7 +1316,12 @@ void model_renderer::render(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swapchain
         create_targets(width, height);
     }
 
-    bool drawing = has_model() && depth_texture != nullptr && viewport.w >= 1 && viewport.h >= 1;
+    SDL_Rect scissor = clamped_scissor(viewport, width, height);
+    bool targets_ok = depth_texture != nullptr && (sample_count == SDL_GPU_SAMPLECOUNT_1 || msaa_texture != nullptr);
+    bool pipelines_ok = mesh_pipeline != nullptr && pbr_pipeline != nullptr && edge_pipeline != nullptr && grid_pipeline != nullptr &&
+                        transparent_back_pipeline != nullptr && transparent_front_pipeline != nullptr && transparent_both_pipeline != nullptr &&
+                        pbr_transparent_back_pipeline != nullptr && pbr_transparent_front_pipeline != nullptr && pbr_transparent_both_pipeline != nullptr;
+    bool drawing = has_model() && targets_ok && pipelines_ok && viewport.w >= 1 && viewport.h >= 1 && scissor.w > 0 && scissor.h > 0;
     bool realistic = params.realistic && !materials.empty();
 
     // how to do the transparent parts, if there are any
@@ -1232,7 +1341,7 @@ void model_renderer::render(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swapchain
     bool peeling = transparency == transparency_peeled &&
                    std::any_of(params.parts->begin(), params.parts->end(), [](step_part const &part) { return part.visible && part.num_transparent_indices != 0; });
 
-    bool msaa = msaa_texture != nullptr;
+    bool msaa = targets_ok && msaa_texture != nullptr;
 
     SDL_GPUColorTargetInfo color{};
     color.clear_color = { background[0], background[1], background[2], 1.0f };
@@ -1256,14 +1365,12 @@ void model_renderer::render(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swapchain
     depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     depth.cycle = true;
 
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, depth_texture != nullptr ? &depth : nullptr);
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, targets_ok ? &depth : nullptr);
 
     if(drawing) {
 
         SDL_GPUViewport vp{ viewport.x, viewport.y, viewport.w, viewport.h, 0.0f, 1.0f };
         SDL_SetGPUViewport(pass, &vp);
-
-        SDL_Rect scissor{ (int)viewport.x, (int)viewport.y, (int)viewport.w, (int)viewport.h };
         SDL_SetGPUScissor(pass, &scissor);
 
         vertex_uniforms uniforms{ params.view, params.projection };
@@ -1377,7 +1484,12 @@ void model_renderer::render(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swapchain
                     step_part const &part = (*params.parts)[i];
                     if(part.visible && part.num_transparent_indices != 0) {
                         gpu::vec3 middle = (part.bounds_min + part.bounds_max) * 0.5f;
-                        order.emplace_back((middle - params.eye).length(), i);
+                        gpu::vec3 d = middle - params.eye;
+                        float dist = params.orthographic ? gpu::dot(d, params.forward) : (d.x * d.x + d.y * d.y + d.z * d.z);
+                        if(!std::isfinite(dist)) {
+                            dist = 0.0f;
+                        }
+                        order.emplace_back(dist, i);
                     }
                 }
             }

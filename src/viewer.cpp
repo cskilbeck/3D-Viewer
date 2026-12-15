@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <expected>
 #include <format>
@@ -15,6 +16,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlgpu3.h"
 
+#include <cmrc/cmrc.hpp>
 #include <nfd.h>
 
 #include "single_instance.h"
@@ -26,6 +28,8 @@
 using namespace sdl_compat;
 
 LOG_CONTEXT("viewer", info);
+
+CMRC_DECLARE(my_assets);
 
 namespace
 {
@@ -101,6 +105,18 @@ bool viewer::mouse_in_viewport() const
     return mouse_x >= viewport_xpos && mouse_x < viewport_xpos + viewport_width && mouse_y >= viewport_ypos && mouse_y < viewport_ypos + viewport_height;
 }
 
+void viewer::cancel_drag()
+{
+    if(dragging == drag_mode::zoom) {
+        // the cursor goes back to where the zoom started
+        set_input_mode_cursor_normal();
+        mouse_x = saved_cursor_x;
+        mouse_y = saved_cursor_y;
+    }
+    dragging = drag_mode::none;
+    drag_button = 0;
+}
+
 //////////////////////////////////////////////////////////////////////
 // LMB click select, LMB drag orbit, RMB/Shift+LMB pan, MMB drag zoom, wheel zoom
 
@@ -109,20 +125,17 @@ void viewer::on_mouse_button(int button, int action, int mods)
     set_active();
 
     if(action == ACTION_RELEASE) {
+        if(dragging == drag_mode::none || button != drag_button) {
+            return;
+        }
         if(dragging == drag_mode::click && button == MOUSE_BUTTON_LEFT) {
             pick(mouse_x, mouse_y);
         }
-        if(dragging == drag_mode::zoom) {
-            // the cursor goes back to where the zoom started
-            set_input_mode_cursor_normal();
-            mouse_x = saved_cursor_x;
-            mouse_y = saved_cursor_y;
-        }
-        dragging = drag_mode::none;
+        cancel_drag();
         return;
     }
 
-    if(!mouse_in_viewport() || model == nullptr) {
+    if(dragging != drag_mode::none || !mouse_in_viewport() || model == nullptr) {
         return;
     }
 
@@ -130,6 +143,7 @@ void viewer::on_mouse_button(int button, int action, int mods)
     stop_zoom();
 
     if(button == MOUSE_BUTTON_LEFT) {
+        drag_button = button;
         if((mods & KMOD_SHIFT_FLAG) != 0) {
             start_pan();
         } else {
@@ -138,9 +152,11 @@ void viewer::on_mouse_button(int button, int action, int mods)
             click_y = mouse_y;
         }
     } else if(button == MOUSE_BUTTON_RIGHT) {
+        drag_button = button;
         start_pan();
     } else if(button == MOUSE_BUTTON_MIDDLE) {
         // hide the cursor and use relative motion so the window edge doesn't stop it
+        drag_button = button;
         dragging = drag_mode::zoom;
         zoom_x = mouse_x;
         zoom_y = mouse_y;
@@ -474,7 +490,7 @@ bool viewer::model_bounds(gpu::vec3 &box_min, gpu::vec3 &box_max) const
 
 float viewer::viewport_aspect() const
 {
-    return viewport_height > 0 ? (float)viewport_width / (float)viewport_height : 1.0f;
+    return (viewport_width > 0 && viewport_height > 0) ? (float)viewport_width / (float)viewport_height : 1.0f;
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -607,6 +623,7 @@ void viewer::add_recent_file(std::filesystem::path const &path)
 
 void viewer::on_closed()
 {
+    cancel_drag();
     if(listening) {
         single_instance::stop_listening();
         listening = false;
@@ -618,8 +635,18 @@ void viewer::on_closed()
     model.reset();
     loaded_model.reset();
     loaded_textures.release();    // before the device goes
-    save_settings(settings_path());
-    NFD_Quit();
+    if(settings_loaded) {
+        save_settings(settings_path());
+    }
+    if(nfd_initialized) {
+        NFD_Quit();
+        nfd_initialized = false;
+    }
+    if(imgui_backends_initialized) {
+        ImGui_ImplSDLGPU3_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        imgui_backends_initialized = false;
+    }
     gpu_window::on_closed();
     renderer.cleanup();
     gpu_dev.shutdown();
@@ -675,10 +702,20 @@ void viewer::on_window_refresh()
 
 //////////////////////////////////////////////////////////////////////
 
+void viewer::on_window_focus(int focused)
+{
+    gpu_window::on_window_focus(focused);
+    if(!focused) {
+        cancel_drag();
+    }
+}
+
+//////////////////////////////////////////////////////////////////////
+
 bool viewer::on_init()
 {
 
-#ifdef WIN32
+#ifdef _WIN32
     HICON hIcon = LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(1));
     if(hIcon) {
         HWND hwnd = (HWND)get_native_window_handle();
@@ -688,9 +725,19 @@ bool viewer::on_init()
             SendMessage(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
         }
     }
+#else
+    auto assets = cmrc::my_assets::get_filesystem();
+    if(assets.is_file("icon.png")) {
+        auto icon = assets.open("icon.png");
+        set_icon(reinterpret_cast<uint8_t const *>(icon.begin()), icon.size());
+    }
 #endif
 
-    NFD_Init();
+    if(NFD_Init() == NFD_OKAY) {
+        nfd_initialized = true;
+    } else {
+        LOG_WARNING("NFD_Init failed: {}", NFD_GetError());
+    }
 
     get_window_size(&window_width, &window_height);
 
@@ -709,6 +756,7 @@ bool viewer::on_init()
     imgui_gpu_info.ColorTargetFormat = swapchain_format;
     imgui_gpu_info.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
     ImGui_ImplSDLGPU3_Init(&imgui_gpu_info);
+    imgui_backends_initialized = true;
 
     if(!renderer.init(gpu_dev, swapchain_format)) {
         LOG_ERROR("Renderer init failed");
@@ -723,6 +771,7 @@ bool viewer::on_init()
         path = home_path() / "3DViewer.settings";
     }
     load_settings(path);
+    settings_loaded = true;
 
     return true;
 }
@@ -752,12 +801,19 @@ void viewer::open_file(std::filesystem::path const &path)
     loading = true;
 
     loader = std::jthread([this, path](std::stop_token stop) {
-        auto result = load_step_model(path, stop, load_progress);
-
-        // big textures take a while to upload, do it here rather than stalling the main thread
+        std::expected<std::unique_ptr<step_model>, std::string> result = std::unexpected(std::string("Unexpected error"));
         model_renderer::texture_set textures;
-        if(result.has_value() && !stop.stop_requested()) {
-            textures = renderer.upload_textures(*result.value(), stop);
+        try {
+            result = load_step_model(path, stop, load_progress);
+
+            // big textures take a while to upload, do it here rather than stalling the main thread
+            if(result.has_value() && !stop.stop_requested()) {
+                textures = renderer.upload_textures(*result.value(), stop);
+            }
+        } catch(std::exception const &e) {
+            result = std::unexpected(std::format("Failed to load model: {}", e.what()));
+        } catch(...) {
+            result = std::unexpected("Failed to load model: unknown error");
         }
         {
             std::lock_guard _(loaded_mutex);
@@ -856,6 +912,8 @@ void viewer::check_loaded()
         add_recent_file(model->path);
     } else if(load_error != "Cancelled") {
         LOG_ERROR("{}", load_error);
+        load_error_popup = std::move(load_error);
+        load_error.clear();
         ImGui::OpenPopup("Load failed");
     }
 }
@@ -1161,9 +1219,10 @@ void viewer::settings_ui()
                 int const num_spacings = (int)std::size(nice_spacings);
 
                 // nearest (in log terms) to the current value
+                float safe_spacing = std::clamp(settings.grid_spacing, 0.001f, 100000.0f);
                 int index = 0;
                 for(int i = 1; i < num_spacings; ++i) {
-                    if(std::abs(std::log(nice_spacings[i] / settings.grid_spacing)) < std::abs(std::log(nice_spacings[index] / settings.grid_spacing))) {
+                    if(std::abs(std::log(nice_spacings[i] / safe_spacing)) < std::abs(std::log(nice_spacings[index] / safe_spacing))) {
                         index = i;
                     }
                 }
@@ -1344,6 +1403,7 @@ void viewer::ui()
                 }
             }
             if(ImGui::MenuItem("Close", nullptr, nullptr, model != nullptr)) {
+                cancel_drag();
                 select_node(-1, false);
                 isolated = false;
                 model.reset();
@@ -1563,10 +1623,10 @@ void viewer::ui()
     settings_ui();
 
     if(ImGui::BeginPopupModal("Load failed", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted(load_error.c_str());
+        ImGui::TextUnformatted(load_error_popup.c_str());
         ImGui::Separator();
         if(ImGui::Button("OK")) {
-            load_error.clear();
+            load_error_popup.clear();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SetItemDefaultFocus();
@@ -1627,21 +1687,24 @@ void viewer::on_render()
         ImGui::DockBuilderFinish(dockspace_id);
     }
 
-    ImGuiDockNode *central_node = ImGui::DockBuilderGetCentralNode(dockspace_id);
+    auto update_viewport_rect = [&]() {
+        ImGuiDockNode *central_node = ImGui::DockBuilderGetCentralNode(dockspace_id);
+        if(central_node) {
+            ImGuiViewport *main_viewport = ImGui::GetMainViewport();
+            viewport_xpos = (int)(central_node->Pos.x - main_viewport->Pos.x);
+            viewport_ypos = (int)(central_node->Pos.y - main_viewport->Pos.y);
+            viewport_width = (int)central_node->Size.x;
+            viewport_height = (int)central_node->Size.y;
+        } else {
+            // this should never happen
+            viewport_xpos = 0;
+            viewport_ypos = 0;
+            viewport_width = window_width;
+            viewport_height = window_height;
+        }
+    };
 
-    if(central_node) {
-        ImGuiViewport *main_viewport = ImGui::GetMainViewport();
-        viewport_xpos = (int)(central_node->Pos.x - main_viewport->Pos.x);
-        viewport_ypos = (int)(central_node->Pos.y - main_viewport->Pos.y);
-        viewport_width = (int)central_node->Size.x;
-        viewport_height = (int)central_node->Size.y;
-    } else {
-        // this should never happen
-        viewport_xpos = 0;
-        viewport_ypos = 0;
-        viewport_width = window_width;
-        viewport_height = window_height;
-    }
+    update_viewport_rect();
 
     if(window_width == 0 || window_height == 0) {
         return;
@@ -1649,8 +1712,9 @@ void viewer::on_render()
 
     double t = get_time();
 
-    gpu_render();
     ui();
+    update_viewport_rect();
+    gpu_render();
     last_frame_cpu_time = get_time() - t;
 }
 
@@ -1683,7 +1747,7 @@ void viewer::gpu_render()
 
     model_renderer::viewport_t vp{ viewport_xpos * scale_x, viewport_ypos * scale_y, viewport_width * scale_x, viewport_height * scale_y };
 
-    float aspect = vp.h > 0 ? vp.w / vp.h : 1.0f;
+    float aspect = (vp.w > 0 && vp.h > 0) ? vp.w / vp.h : 1.0f;
 
     auto const &bg = settings.background_color;
     float background[3] = { bg.r, bg.g, bg.b };
@@ -1698,6 +1762,8 @@ void viewer::gpu_render()
     params.view = cam.view_matrix();
     params.projection = cam.projection_matrix(aspect);
     params.eye = cam.eye();
+    params.forward = cam.basis().forward;
+    params.orthographic = cam.orthographic;
     params.show_edges = settings.show_edges;
 
     // line widths are in window pixels, the viewport is in render target pixels (more on a high DPI screen)

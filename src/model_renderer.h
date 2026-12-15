@@ -77,7 +77,9 @@ struct model_renderer
         float background[3];
         gpu::mat4 view;
         gpu::mat4 projection;
-        gpu::vec3 eye;    // for sorting transparent things
+        gpu::vec3 eye;        // for sorting transparent things
+        gpu::vec3 forward;    // view direction, for orthographic sorting
+        bool orthographic;
         bool show_edges;
         float edge_width;    // pixels
         float axis_width;
@@ -130,8 +132,9 @@ struct model_renderer
     SDL_GPUGraphicsPipeline *grid_pipeline{};
 
     // depth peeling
-    SDL_GPUGraphicsPipeline *opaque_depth_pipeline{};    // opaque depth without MSAA
-    SDL_GPUGraphicsPipeline *peel_depth_pipeline{};      // the next layer's depth
+    SDL_GPUGraphicsPipeline *opaque_depth_pipeline{};        // opaque depth without MSAA
+    SDL_GPUGraphicsPipeline *pbr_opaque_depth_pipeline{};    // alpha-masked opaque depth without MSAA
+    SDL_GPUGraphicsPipeline *peel_depth_pipeline{};          // the next layer's depth
     SDL_GPUGraphicsPipeline *pbr_peel_depth_pipeline{};
     SDL_GPUGraphicsPipeline *peel_color_pipeline{};    // its color, blended under the layers so far
     SDL_GPUGraphicsPipeline *pbr_peel_color_pipeline{};
@@ -207,6 +210,7 @@ struct model_renderer
     SDL_GPUBuffer *sorted_index_buffer{};
     SDL_GPUTransferBuffer *sorted_transfer_buffer{};
     gpu::vec3 sorted_eye{};
+    gpu::vec3 sorted_forward{};
     uint64_t sorted_signature{};
     bool sorted_valid{ false };
 

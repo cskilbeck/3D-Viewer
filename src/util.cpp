@@ -27,25 +27,6 @@ char const *settings_filename{ "3D-Viewer.settings" };
 
 //////////////////////////////////////////////////////////////////////
 
-std::optional<std::string> get_env_var(const std::string &key)
-{
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    // ReSharper disable once CppDeprecatedEntity
-    const char *val = std::getenv(key.c_str());
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    if(val == nullptr) {
-        return std::nullopt;
-    }
-    return std::string(val);
-}
-
-//////////////////////////////////////////////////////////////////////
-
 std::filesystem::path config_path(std::string const &application_name, std::string const &filename)
 {
     namespace fs = std::filesystem;
@@ -53,18 +34,13 @@ std::filesystem::path config_path(std::string const &application_name, std::stri
     fs::path base_path;
 
 #if defined(_WIN32)
-    // Windows: Use %LOCALAPPDATA%/application_name
-    auto local_app_data = get_env_var("LOCALAPPDATA");
-    if(local_app_data.has_value()) {
-        base_path = fs::path(local_app_data.value()) / application_name;
+    // Windows: Use %LOCALAPPDATA%/application_name (wide version so non-ascii user names work)
+    if(wchar_t const *local_app_data = _wgetenv(L"LOCALAPPDATA"); local_app_data != nullptr && local_app_data[0] != 0) {
+        base_path = fs::path(local_app_data) / application_name;
+    } else if(wchar_t const *user_profile = _wgetenv(L"USERPROFILE"); user_profile != nullptr && user_profile[0] != 0) {
+        base_path = fs::path(user_profile) / "AppData" / "Local" / application_name;
     } else {
-        // Fallback if env var is missing
-        auto user_profile = get_env_var("USERPROFILE");
-        if(user_profile.has_value()) {
-            base_path = fs::path(user_profile.value()) / "AppData" / "Local" / application_name;
-        } else {
-            base_path = fs::path(".") / application_name;
-        }
+        base_path = fs::path(".") / application_name;
     }
 
 #elif defined(__APPLE__)
@@ -96,7 +72,8 @@ std::filesystem::path config_path(std::string const &application_name, std::stri
 
     // Ensure the directory exists before returning the file path
     if(!base_path.empty()) {
-        create_directories(base_path);
+        std::error_code error;
+        fs::create_directories(base_path, error);
     }
 
     return base_path / filename;
@@ -307,6 +284,9 @@ bool IconButton(const char *label, const char *icon)
 
 void RightAlignButtons(const std::vector<const char *> &labels, bool align_to_content)
 {
+    if(labels.empty()) {
+        return;
+    }
     float totalWidth = 0.0f;
     float spacing = ImGui::GetStyle().ItemSpacing.x;
     for(auto label : labels) {

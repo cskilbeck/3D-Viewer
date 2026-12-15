@@ -25,7 +25,7 @@ namespace
 
     std::string lower_extension(std::filesystem::path const &path)
     {
-        std::string extension = path.extension().string();
+        std::string extension = utf8(path.extension());
         if(!extension.empty()) {
             extension.erase(0, 1);
         }
@@ -94,9 +94,14 @@ int check_models(std::filesystem::path const &directory, bool update)
 
     std::map<std::string, std::filesystem::path> files;    // by name relative to the directory
     std::error_code error;
-    for(auto const &entry : std::filesystem::recursive_directory_iterator(directory, error)) {
-        if(entry.is_regular_file() && std::find(supported.begin(), supported.end(), lower_extension(entry.path())) != supported.end()) {
-            files[utf8(std::filesystem::relative(entry.path(), directory))] = entry.path();
+    for(std::filesystem::recursive_directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        std::error_code entry_error;
+        if(it->is_regular_file(entry_error) && !entry_error &&
+           std::find(supported.begin(), supported.end(), lower_extension(it->path())) != supported.end()) {
+            std::filesystem::path rel = std::filesystem::relative(it->path(), directory, entry_error);
+            if(!entry_error) {
+                files[utf8(rel)] = it->path();
+            }
         }
     }
     if(error) {

@@ -1,11 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <Bnd_Box.hxx>
+#include <gp.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt2d.hxx>
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -22,13 +24,20 @@ LOG_CONTEXT("model_builder", info);
 
 std::optional<step_texture> decode_texture(uint8_t const *data, size_t size, bool srgb, std::string const &name)
 {
+    if(data == nullptr || size == 0) {
+        return std::nullopt;
+    }
+
     step_texture result;
     result.srgb = srgb;
 
     if(size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
         int width, height;
         uint8_t *pixels = WebPDecodeRGBA(data, size, &width, &height);
-        if(pixels == nullptr) {
+        if(pixels == nullptr || width <= 0 || height <= 0) {
+            if(pixels != nullptr) {
+                WebPFree(pixels);
+            }
             LOG_WARNING("Can't decode WebP texture {}", name);
             return std::nullopt;
         }
@@ -37,9 +46,16 @@ std::optional<step_texture> decode_texture(uint8_t const *data, size_t size, boo
         result.pixels.assign(pixels, pixels + (size_t)width * height * 4);
         WebPFree(pixels);
     } else {
+        if(size > (size_t)INT_MAX) {
+            LOG_WARNING("Texture {} is too large ({} bytes)", name, size);
+            return std::nullopt;
+        }
         int width, height, channels;
         uint8_t *pixels = stbi_load_from_memory(data, (int)size, &width, &height, &channels, 4);
-        if(pixels == nullptr) {
+        if(pixels == nullptr || width <= 0 || height <= 0) {
+            if(pixels != nullptr) {
+                stbi_image_free(pixels);
+            }
             LOG_WARNING("Can't decode texture {}: {}", name, stbi_failure_reason());
             return std::nullopt;
         }
@@ -76,17 +92,26 @@ int model_builder::end_part(int node_index)
     part.num_batches = (uint32_t)model.batches.size() - part.first_batch;
 
     bool has_transparent = std::any_of(transparent_indices.begin(), transparent_indices.end(), [](auto const &t) { return !t.second.empty(); });
-    if(part.num_indices == 0 && !has_transparent) {
+    if(part.num_indices == 0 && !has_transparent && part.num_edge_vertices == 0) {
         return -1;
     }
 
     float constexpr big = 3.4e38f;
     part.bounds_min = { big, big, big };
     part.bounds_max = { -big, -big, -big };
+    bool has_bounds = false;
     for(size_t i = part_first_vertex; i < model.vertices.size(); ++i) {
         float const *p = model.vertices[i].position;
         part.bounds_min = { std::min(part.bounds_min.x, p[0]), std::min(part.bounds_min.y, p[1]), std::min(part.bounds_min.z, p[2]) };
         part.bounds_max = { std::max(part.bounds_max.x, p[0]), std::max(part.bounds_max.y, p[1]), std::max(part.bounds_max.z, p[2]) };
+        has_bounds = true;
+    }
+    if(!has_bounds) {
+        for(size_t i = part_first_edge_vertex; i < model.edges.size(); ++i) {
+            float const *p = model.edges[i].position;
+            part.bounds_min = { std::min(part.bounds_min.x, p[0]), std::min(part.bounds_min.y, p[1]), std::min(part.bounds_min.z, p[2]) };
+            part.bounds_max = { std::max(part.bounds_max.x, p[0]), std::max(part.bounds_max.y, p[1]), std::max(part.bounds_max.z, p[2]) };
+        }
     }
 
     int part_index = (int)model.parts.size();
@@ -97,7 +122,77 @@ int model_builder::end_part(int node_index)
 }
 
 //////////////////////////////////////////////////////////////////////
-// put the transparent triangles after all the opaque ones
+// put the transparent triangles after all the opaque ones, and build a
+// BVH for large parts so ray picking stays fast
+
+namespace
+{
+    struct tri_info
+    {
+        uint32_t index_offset;
+        gpu::vec3 bmin;
+        gpu::vec3 bmax;
+        gpu::vec3 centroid;
+    };
+
+    void build_bvh_node(std::vector<tri_info> &tris,
+                        uint32_t start,
+                        uint32_t count,
+                        std::vector<pick_bvh_node> &nodes,
+                        std::vector<uint32_t> &tri_out,
+                        int depth)
+    {
+        float constexpr big = 3.4e38f;
+        gpu::vec3 bmin{ big, big, big };
+        gpu::vec3 bmax{ -big, -big, -big };
+        gpu::vec3 cmin{ big, big, big };
+        gpu::vec3 cmax{ -big, -big, -big };
+        for(uint32_t i = start; i < start + count; ++i) {
+            tri_info const &t = tris[i];
+            bmin = { std::min(bmin.x, t.bmin.x), std::min(bmin.y, t.bmin.y), std::min(bmin.z, t.bmin.z) };
+            bmax = { std::max(bmax.x, t.bmax.x), std::max(bmax.y, t.bmax.y), std::max(bmax.z, t.bmax.z) };
+            cmin = { std::min(cmin.x, t.centroid.x), std::min(cmin.y, t.centroid.y), std::min(cmin.z, t.centroid.z) };
+            cmax = { std::max(cmax.x, t.centroid.x), std::max(cmax.y, t.centroid.y), std::max(cmax.z, t.centroid.z) };
+        }
+
+        uint32_t node_index = (uint32_t)nodes.size();
+        nodes.push_back({ bmin, bmax, 0, 0 });
+
+        if(count <= 8 || depth >= 48) {
+            nodes[node_index].first = (uint32_t)tri_out.size();
+            nodes[node_index].count = count;
+            for(uint32_t i = start; i < start + count; ++i) {
+                tri_out.push_back(tris[i].index_offset);
+            }
+            return;
+        }
+
+        gpu::vec3 extent = cmax - cmin;
+        int axis = 0;
+        if(extent.y > extent.x) {
+            axis = 1;
+        }
+        if(extent.z > (axis == 0 ? extent.x : extent.y)) {
+            axis = 2;
+        }
+        auto coord = [axis](gpu::vec3 const &v) { return axis == 0 ? v.x : (axis == 1 ? v.y : v.z); };
+
+        float split = 0.5f * (coord(cmin) + coord(cmax));
+        auto mid_it = std::partition(tris.begin() + start, tris.begin() + start + count, [&](tri_info const &t) { return coord(t.centroid) < split; });
+        uint32_t left_count = (uint32_t)(mid_it - (tris.begin() + start));
+        if(left_count == 0 || left_count == count) {
+            left_count = count / 2;
+            std::nth_element(tris.begin() + start, tris.begin() + start + left_count, tris.begin() + start + count, [&](tri_info const &a, tri_info const &b) {
+                return coord(a.centroid) < coord(b.centroid);
+            });
+        }
+
+        // left child is immediately at node_index + 1
+        build_bvh_node(tris, start, left_count, nodes, tri_out, depth + 1);
+        nodes[node_index].first = (uint32_t)nodes.size();
+        build_bvh_node(tris, start + left_count, count - left_count, nodes, tri_out, depth + 1);
+    }
+}    // namespace
 
 void model_builder::finish()
 {
@@ -112,6 +207,35 @@ void model_builder::finish()
         part.num_transparent_batches = (uint32_t)model.batches.size() - part.first_transparent_batch;
     }
     part_transparent_indices.clear();
+
+    // build per-part BVHs for parts with more than 64 triangles
+    std::vector<tri_info> tris;
+    for(step_part &part : model.parts) {
+        uint32_t num_tris = (part.num_indices + part.num_transparent_indices) / 3;
+        if(num_tris <= 64) {
+            continue;
+        }
+        tris.clear();
+        tris.reserve(num_tris);
+        auto collect = [&](uint32_t first, uint32_t count) {
+            for(uint32_t i = first; i + 2 < first + count; i += 3) {
+                float const *p0 = model.vertices[model.indices[i]].position;
+                float const *p1 = model.vertices[model.indices[i + 1]].position;
+                float const *p2 = model.vertices[model.indices[i + 2]].position;
+                gpu::vec3 bmin{ std::min({ p0[0], p1[0], p2[0] }), std::min({ p0[1], p1[1], p2[1] }), std::min({ p0[2], p1[2], p2[2] }) };
+                gpu::vec3 bmax{ std::max({ p0[0], p1[0], p2[0] }), std::max({ p0[1], p1[1], p2[1] }), std::max({ p0[2], p1[2], p2[2] }) };
+                gpu::vec3 centroid{ (p0[0] + p1[0] + p2[0]) * (1.0f / 3.0f), (p0[1] + p1[1] + p2[1]) * (1.0f / 3.0f),
+                                    (p0[2] + p1[2] + p2[2]) * (1.0f / 3.0f) };
+                tris.push_back({ i, bmin, bmax, centroid });
+            }
+        };
+        collect(part.first_index, part.num_indices);
+        collect(part.first_transparent_index, part.num_transparent_indices);
+        if(!tris.empty()) {
+            part.pick_bvh_root = (int)model.pick_bvh_nodes.size();
+            build_bvh_node(tris, 0, (uint32_t)tris.size(), model.pick_bvh_nodes, model.pick_bvh_tris, 0);
+        }
+    }
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -188,7 +312,7 @@ void model_builder::add_triangles(occ::handle<Poly_Triangulation> const &triangu
 
     // and if there are no normals, make some which keep the sharp edges sharp
     if(!triangulation->HasNormals()) {
-        add_creased_triangles(triangulation, transform, reversed, flip_winding, color, material);
+        add_creased_triangles(triangulation, transform, reversed, flip_winding, mesh_only, color, material);
         return;
     }
 
@@ -236,24 +360,31 @@ void model_builder::add_feature_edges(occ::handle<Poly_Triangulation> const &tri
     int num_nodes = triangulation->NbNodes();
     int num_triangles = triangulation->NbTriangles();
 
-    // weld: quantize positions to a tiny fraction of the mesh size
+    // weld: quantize positions (relative to the mesh center so far-from-origin meshes don't overflow)
     Bnd_Box box;
     for(int i = 1; i <= num_nodes; ++i) {
         box.Add(triangulation->Node(i));
     }
+    if(box.IsVoid()) {
+        return;
+    }
+    double xmin, ymin, zmin, xmax, ymax, zmax;
+    box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+    gp_XYZ box_center((xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5);
     double cell = std::max(std::sqrt(box.SquareExtent()) * 1e-7, 1e-12);
 
     struct key_hash
     {
         size_t operator()(std::array<int64_t, 3> const &k) const noexcept
         {
-            return std::hash<int64_t>{}(k[0] * 73856093LL ^ k[1] * 19349663LL ^ k[2] * 83492791LL);
+            uint64_t h = (uint64_t)k[0] * 73856093ULL ^ (uint64_t)k[1] * 19349663ULL ^ (uint64_t)k[2] * 83492791ULL;
+            return std::hash<uint64_t>{}(h);
         }
     };
     std::unordered_map<std::array<int64_t, 3>, int, key_hash> position_ids;
     std::vector<int> welded(num_nodes + 1);
     for(int i = 1; i <= num_nodes; ++i) {
-        gp_XYZ p = triangulation->Node(i).XYZ();
+        gp_XYZ p = triangulation->Node(i).XYZ() - box_center;
         std::array<int64_t, 3> key{ std::llround(p.X() / cell), std::llround(p.Y() / cell), std::llround(p.Z() / cell) };
         welded[i] = position_ids.try_emplace(key, i).first->second;
     }
@@ -316,10 +447,11 @@ void model_builder::add_creased_triangles(occ::handle<Poly_Triangulation> const 
                                           gp_Trsf const &transform,
                                           bool reversed,
                                           bool flip_winding,
+                                          bool mesh_only,
                                           uint32_t color,
                                           int material)
 {
-    bool has_uvs = triangulation->HasUVNodes();
+    bool has_uvs = mesh_only && triangulation->HasUVNodes();
     double const crease_cos = std::cos(crease_angle_degrees * 3.14159265358979 / 180.0);
 
     int num_nodes = triangulation->NbNodes();
@@ -371,8 +503,8 @@ void model_builder::add_creased_triangles(occ::handle<Poly_Triangulation> const 
                     sum += weighted[other];
                 }
             }
-            if(sum.Modulus() <= 0) {
-                sum = unit[t].Modulus() > 0 ? unit[t] : gp_XYZ(0, 0, 1);
+            if(sum.Modulus() <= gp::Resolution()) {
+                sum = unit[t].Modulus() > gp::Resolution() ? unit[t] : gp_XYZ(0, 0, 1);
             }
             gp_Dir normal = gp_Dir(sum).Transformed(transform);
             if(reversed) {

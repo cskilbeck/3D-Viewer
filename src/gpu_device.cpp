@@ -51,7 +51,12 @@ namespace gpu
 #elif defined(__APPLE__)
         preferred_driver = "metal";
 #endif
-        gpu = SDL_CreateGPUDevice(formats, true, preferred_driver);
+#ifdef _DEBUG
+        bool constexpr debug_mode = true;
+#else
+        bool constexpr debug_mode = false;
+#endif
+        gpu = SDL_CreateGPUDevice(formats, debug_mode, preferred_driver);
         if(!gpu) {
             LOG_ERROR("SDL_CreateGPUDevice failed: {}", SDL_GetError());
             return false;
@@ -67,6 +72,9 @@ namespace gpu
 
         if(!SDL_ClaimWindowForGPUDevice(gpu, window)) {
             LOG_ERROR("SDL_ClaimWindowForGPUDevice failed: {}", SDL_GetError());
+            SDL_DestroyGPUDevice(gpu);
+            gpu = nullptr;
+            window = nullptr;
             return false;
         }
 
@@ -105,6 +113,9 @@ namespace gpu
 
     SDL_GPUBuffer *device::create_buffer(SDL_GPUBufferUsageFlags usage, void const *data, uint32_t size, char const *name)
     {
+        if(size == 0 || data == nullptr) {
+            return nullptr;
+        }
         SDL_GPUBufferCreateInfo ci{};
         ci.usage = usage;
         ci.size = size;
@@ -128,10 +139,22 @@ namespace gpu
         }
 
         void *mapped = SDL_MapGPUTransferBuffer(gpu, transfer, false);
+        if(mapped == nullptr) {
+            LOG_ERROR("SDL_MapGPUTransferBuffer failed for '{}': {}", name, SDL_GetError());
+            SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+            SDL_ReleaseGPUBuffer(gpu, buffer);
+            return nullptr;
+        }
         memcpy(mapped, data, size);
         SDL_UnmapGPUTransferBuffer(gpu, transfer);
 
         SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
+        if(cmd == nullptr) {
+            LOG_ERROR("SDL_AcquireGPUCommandBuffer failed for '{}': {}", name, SDL_GetError());
+            SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+            SDL_ReleaseGPUBuffer(gpu, buffer);
+            return nullptr;
+        }
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
         SDL_GPUTransferBufferLocation src{ transfer, 0 };
         SDL_GPUBufferRegion dst{ buffer, 0, size };
@@ -148,6 +171,14 @@ namespace gpu
 
     SDL_GPUTexture *device::create_texture(void const *pixels, uint32_t width, uint32_t height, bool srgb, bool mipmaps, char const *name)
     {
+        if(pixels == nullptr || width == 0 || height == 0) {
+            return nullptr;
+        }
+        uint64_t byte_size = (uint64_t)width * height * 4;
+        if(byte_size > UINT32_MAX) {
+            LOG_ERROR("Texture '{}' ({}x{}) is too large", name, width, height);
+            return nullptr;
+        }
         SDL_GPUTextureFormat format = srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 
         // generating mipmaps renders into them
@@ -175,7 +206,7 @@ namespace gpu
             return nullptr;
         }
 
-        uint32_t size = width * height * 4;
+        uint32_t size = (uint32_t)byte_size;
         SDL_GPUTransferBufferCreateInfo tci{};
         tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         tci.size = size;
@@ -187,10 +218,22 @@ namespace gpu
         }
 
         void *mapped = SDL_MapGPUTransferBuffer(gpu, transfer, false);
+        if(mapped == nullptr) {
+            LOG_ERROR("SDL_MapGPUTransferBuffer failed for '{}': {}", name, SDL_GetError());
+            SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+            SDL_ReleaseGPUTexture(gpu, texture);
+            return nullptr;
+        }
         memcpy(mapped, pixels, size);
         SDL_UnmapGPUTransferBuffer(gpu, transfer);
 
         SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
+        if(cmd == nullptr) {
+            LOG_ERROR("SDL_AcquireGPUCommandBuffer failed for '{}': {}", name, SDL_GetError());
+            SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+            SDL_ReleaseGPUTexture(gpu, texture);
+            return nullptr;
+        }
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
         SDL_GPUTextureTransferInfo src{};
         src.transfer_buffer = transfer;

@@ -12,7 +12,7 @@ namespace
 {
     using namespace std::chrono;
 
-    time_point log_startup_timestamp{ system_clock::now() };
+    time_point log_startup_timestamp{ steady_clock::now() };
 
     [[maybe_unused]] constexpr char const *black = "\x1b[30m";
     [[maybe_unused]] constexpr char const *red = "\x1b[31m";
@@ -41,6 +41,9 @@ namespace
         return "";
 #else
         int l = level;
+        if(l < 0 || l >= (int)std::size(log_level_colors)) {
+            return "";
+        }
         return log_level_colors[l];
 #endif
     }
@@ -50,6 +53,9 @@ namespace
     constexpr char const *log_name(logging::log_level_t level)
     {
         int l = level;
+        if(l < 0 || l >= (int)std::size(log_level_names)) {
+            return "?";
+        }
         return log_level_names[l];
     }
 
@@ -67,7 +73,7 @@ namespace logging
 
     void emit(log_level_t level, char const *context, char const *fmt, std::format_args const &fmt_args)
     {
-        time_point<system_clock> now = system_clock::now();
+        time_point<steady_clock> now = steady_clock::now();
         auto nanos = duration_cast<nanoseconds>(now - log_startup_timestamp).count();
         auto micros = nanos / 1000;
         auto micro10 = (nanos / 100) % 10;
@@ -77,10 +83,6 @@ namespace logging
         std::string log_message = std::format("{:010d}.{} {}{} {:<12.12s} {}{}", micros, micro10, level_color, level_name, context, reset_color, message);
         if(log_emitter_function != nullptr) {
             log_emitter_function(log_message.c_str());
-        }
-
-        if(level == log_level_fatal) {
-            exit(1);
         }
     }
 

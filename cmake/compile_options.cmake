@@ -42,7 +42,6 @@ if (MSVC)
 
     set(RELEASE_ONLY_FLAGS
             /Ot
-            /fp:fast
             /Oi
     )
 
@@ -50,7 +49,6 @@ if (MSVC)
     if (IS_CLANG_CL)
         list(APPEND RELEASE_ONLY_FLAGS
                 /clang:-O3
-                /clang:-ffast-math
         )
     endif ()
 
@@ -64,7 +62,6 @@ else ()
 
     set(RELEASE_ONLY_FLAGS
             -O3
-            -ffast-math
             -flto            # Full LTO (not thin) to match MSVC /GL behavior
     )
 

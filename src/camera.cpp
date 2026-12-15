@@ -70,6 +70,10 @@ void camera::look_along(gpu::vec3 const &direction, gpu::vec3 const &up_hint)
 {
     forward = gpu::normalize(direction);
     gpu::vec3 right = gpu::cross(forward, up_hint);
+    if(right.length() < 1e-6f) {
+        gpu::vec3 fallback = std::abs(forward.z) < 0.9f ? gpu::vec3{ 0, 0, 1 } : gpu::vec3{ 0, 1, 0 };
+        right = gpu::cross(forward, fallback);
+    }
     up = gpu::normalize(gpu::cross(gpu::normalize(right), forward));
 
     if(!trackball && std::abs(forward.z) > std::sin(max_pitch)) {
@@ -124,6 +128,7 @@ void camera::fit_box_target(gpu::vec3 const &box_min, gpu::vec3 const &box_max, 
 
     basis_t b = basis();
 
+    aspect = std::max(aspect, 1e-4f);
     float scale = std::max(1.0f - 2.0f * border, 0.05f);
     float tan_half_fov = std::tan(fov_y * 0.5f);
     float tan_y = tan_half_fov * scale;
@@ -143,7 +148,7 @@ void camera::fit_box_target(gpu::vec3 const &box_min, gpu::vec3 const &box_max, 
         }
     }
 
-    new_distance = std::max(d, scene_radius * 1e-4f);
+    new_distance = std::max({ d, scene_radius * 1e-4f, 1e-6f });
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -179,7 +184,9 @@ bool camera::update(double now)
     float eased = t < 0.5f ? 4.0f * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f;
 
     target = anim_from_target + (anim_to_target - anim_from_target) * eased;
-    distance = std::exp(std::log(anim_from_distance) + (std::log(anim_to_distance) - std::log(anim_from_distance)) * eased);
+    float from_d = std::max(anim_from_distance, 1e-6f);
+    float to_d = std::max(anim_to_distance, 1e-6f);
+    distance = std::exp(std::log(from_d) + (std::log(to_d) - std::log(from_d)) * eased);
 
     if(t >= 1.0f) {
         target = anim_to_target;
@@ -262,9 +269,10 @@ void camera::move(gpu::vec3 const &delta, float viewport_height)
 void camera::scale_view(float wheel_clicks, gpu::vec3 const &point, float viewport_height)
 {
     // scene's bounding sphere no smaller than min_scene_pixels
+    float cur_distance = std::max(distance, 1e-6f);
     float max_distance = scene_radius * std::max(viewport_height, 1.0f) / (min_scene_pixels * std::tan(fov_y * 0.5f));
-    float new_distance = std::clamp(distance * std::pow(ortho_zoom_step, wheel_clicks), scene_radius * 1e-5f, std::max(max_distance, distance));
-    float scale = new_distance / distance;
+    float new_distance = std::clamp(cur_distance * std::pow(ortho_zoom_step, wheel_clicks), std::max(scene_radius * 1e-5f, 1e-6f), std::max(max_distance, cur_distance));
+    float scale = new_distance / cur_distance;
 
     basis_t b = basis();
     gpu::vec3 offset = target - point;
@@ -334,10 +342,12 @@ gpu::mat4 camera::view_matrix() const
 
 gpu::mat4 camera::projection_matrix(float aspect) const
 {
+    aspect = std::max(aspect, 1e-4f);
     float eye_distance = eye().length();
     if(orthographic) {
         float h = half_height();
-        float far_z = eye_distance + std::max(scene_radius * 1.1f, far_extent);
+        float back = std::max(distance, target.length() + scene_radius * 2.0f);
+        float far_z = std::max(eye_distance + scene_radius * 1.1f, back + std::max(scene_radius * 1.1f, far_extent));
         return gpu::mat4::orthographic_reversed(h * aspect, h, 0.0f, far_z);
     }
     float near_z = std::max(scene_radius * 1e-5f, eye_distance * 1e-4f);

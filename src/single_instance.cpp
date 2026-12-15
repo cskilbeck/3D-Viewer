@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -105,6 +106,10 @@ namespace
         if(s == no_socket) {
             return no_socket;
         }
+#if defined(SO_NOSIGPIPE)
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         if(connect(s, (sockaddr const *)&address, sizeof(address)) != 0) {
             close_socket(s);
             return no_socket;
@@ -114,7 +119,10 @@ namespace
 
     //////////////////////////////////////////////////////////////////////
 
-    std::atomic<bool> stopping{ false };
+    // single NUL byte sent by start_listening() to probe whether another instance is alive without waking it up
+    char constexpr probe_byte = '\0';
+
+    std::shared_ptr<std::atomic<bool>> listener_stopping;
     std::thread listener;
     socket_t listen_socket = no_socket;
 
@@ -134,7 +142,15 @@ bool single_instance::send_to_running(std::filesystem::path const &file)
     AllowSetForegroundWindow(ASFW_ANY);
 #endif
 
-    std::u8string path = file.empty() ? std::u8string() : std::filesystem::absolute(file).u8string();
+    std::filesystem::path target = file;
+    if(!file.empty()) {
+        std::error_code error;
+        std::filesystem::path abs = std::filesystem::absolute(file, error);
+        if(!error) {
+            target = std::move(abs);
+        }
+    }
+    std::u8string path = target.empty() ? std::u8string() : target.u8string();
     char const *data = (char const *)path.data();
     size_t remaining = path.size();
 #if defined(MSG_NOSIGNAL)
@@ -159,6 +175,10 @@ bool single_instance::send_to_running(std::filesystem::path const &file)
 
 bool single_instance::start_listening(std::function<void(std::filesystem::path const &)> on_request)
 {
+    if(listen_socket != no_socket) {
+        return true;
+    }
+
     sockaddr_un address;
     if(!init_sockets() || !make_address(address)) {
         return false;
@@ -173,6 +193,12 @@ bool single_instance::start_listening(std::function<void(std::filesystem::path c
         // someone else is listening, or it's left over from one which didn't exit cleanly
         socket_t other = connect_to_running();
         if(other != no_socket) {
+#if defined(MSG_NOSIGNAL)
+            int const flags = MSG_NOSIGNAL;
+#else
+            int const flags = 0;
+#endif
+            send(other, &probe_byte, 1, flags);
             close_socket(other);
             close_socket(s);
             return false;
@@ -187,18 +213,21 @@ bool single_instance::start_listening(std::function<void(std::filesystem::path c
     }
     if(listen(s, 4) != 0) {
         close_socket(s);
+        std::error_code error;
+        std::filesystem::remove(socket_path(), error);
         return false;
     }
 
     listen_socket = s;
-    stopping = false;
+    auto stop_flag = std::make_shared<std::atomic<bool>>(false);
+    listener_stopping = stop_flag;
 
     // waits for connections with no timeout, so it costs nothing while it's idle: stop_listening()
     // wakes it up by connecting itself (closing the socket doesn't wake accept() everywhere)
-    listener = std::thread([s, on_request] {
+    listener = std::thread([s, stop_flag, on_request = std::move(on_request)] {
         while(true) {
             socket_t client = accept(s, nullptr, nullptr);
-            if(stopping) {
+            if(*stop_flag) {
                 if(client != no_socket) {
                     close_socket(client);
                 }
@@ -223,7 +252,13 @@ bool single_instance::start_listening(std::function<void(std::filesystem::path c
                 request.append(buffer, (size_t)got);
             }
             close_socket(client);
+            if(*stop_flag) {
+                break;
+            }
             if(complete) {
+                if(request.size() == 1 && request[0] == probe_byte) {
+                    continue;    // liveness probe from another instance, don't wake/raise
+                }
                 on_request(std::filesystem::path(std::u8string(request.begin(), request.end())));
             } else {
                 LOG_WARNING("Ignoring an incomplete request from another instance");
@@ -241,7 +276,9 @@ void single_instance::stop_listening()
         return;
     }
     // wake the listener up so it sees it's stopping
-    stopping = true;
+    if(listener_stopping) {
+        *listener_stopping = true;
+    }
     socket_t wake = connect_to_running();
     if(wake != no_socket) {
         close_socket(wake);
@@ -261,6 +298,7 @@ void single_instance::stop_listening()
             listener.detach();
         }
     }
+    listener_stopping.reset();
     listen_socket = no_socket;
     std::error_code error;
     std::filesystem::remove(socket_path(), error);

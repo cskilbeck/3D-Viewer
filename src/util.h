@@ -39,5 +39,5 @@ bool SegmentedControl(char const *label, bool *value, char const *off_option, ch
 static double get_time()
 {
     using namespace std::chrono;
-    return duration<double>(system_clock::now().time_since_epoch()).count();
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
 }

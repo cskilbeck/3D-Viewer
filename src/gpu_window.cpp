@@ -21,11 +21,6 @@ LOG_CONTEXT("gpu_window", info);
 
 CMRC_DECLARE(my_assets);
 
-namespace
-{
-    std::string const imgui_ini_filename = config_path(app_name, "imgui.ini").string();
-}    // namespace
-
 //////////////////////////////////////////////////////////////////////
 
 void gpu_window::set_icon(uint8_t const *png_data, size_t png_size) const
@@ -181,12 +176,23 @@ void *gpu_window::get_native_window_handle() const
 
 void gpu_window::init()
 {
-    SDL_Init(SDL_INIT_VIDEO);
+    if(!SDL_Init(SDL_INIT_VIDEO)) {
+        LOG_ERROR("SDL_Init failed: {}", SDL_GetError());
+        should_close = true;
+        return;
+    }
+    sdl_initialized = true;
 
     window = SDL_CreateWindow(window_name().c_str(), 1600, 900, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+    if(window == nullptr) {
+        LOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
+        should_close = true;
+        return;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    imgui_initialized = true;
     ImGuiIO &io = ImGui::GetIO();
 
     auto fs = cmrc::my_assets::get_filesystem();
@@ -210,6 +216,8 @@ void gpu_window::init()
 
     io.Fonts->AddFontFromMemoryTTF(const_cast<void *>(matsym_font_data_ptr), static_cast<int>(matsym_font_data_size), iconSize, &font_cfg);
 
+    std::u8string ini_utf8 = config_path(app_name, "imgui.ini").u8string();
+    imgui_ini_filename.assign(ini_utf8.begin(), ini_utf8.end());
     io.IniFilename = imgui_ini_filename.c_str();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
@@ -292,6 +300,23 @@ void gpu_window::on_frame()
 
 bool gpu_window::update()
 {
+    auto close_window = [&]() {
+        on_closed();
+        if(window != nullptr) {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        if(sdl_initialized) {
+            SDL_Quit();
+            sdl_initialized = false;
+        }
+    };
+
+    if(should_close) {
+        close_window();
+        return false;
+    }
+
     // ImGui doesn't draw windows on their first frame (it's measuring them) so
     // don't go idle until a few frames have been presented, otherwise the window
     // stays blank until some input arrives
@@ -372,7 +397,8 @@ bool gpu_window::update()
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             ImGuiIO &io = ImGui::GetIO();
-            if(io.WantCaptureMouse) {
+            // always forward button releases so an in-progress drag isn't left stuck if the cursor ends up over ImGui
+            if(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && io.WantCaptureMouse) {
                 break;
             }
             int action = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) ? sdl_compat::ACTION_PRESS : sdl_compat::ACTION_RELEASE;
@@ -382,7 +408,7 @@ bool gpu_window::update()
 
         case SDL_EVENT_MOUSE_MOTION: {
             ImGuiIO &io = ImGui::GetIO();
-            if(io.WantCaptureMouse) {
+            if(!cursor_hidden && !is_dragging() && io.WantCaptureMouse) {
                 break;
             }
             if(cursor_hidden) {
@@ -420,9 +446,7 @@ bool gpu_window::update()
     }
 
     if(should_close) {
-        on_closed();
-        SDL_DestroyWindow(window);
-        SDL_Quit();
+        close_window();
         return false;
     }
 
@@ -436,7 +460,8 @@ bool gpu_window::update()
 
 void gpu_window::on_closed()
 {
-    ImGui_ImplSDLGPU3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
+    if(imgui_initialized) {
+        ImGui::DestroyContext();
+        imgui_initialized = false;
+    }
 }

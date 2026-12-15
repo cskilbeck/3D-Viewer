@@ -104,12 +104,17 @@ struct settings_t
 
     void from_json(const nlohmann::json &j)
     {
-        LOG_CONTEXT("from_json", debug);
-#define X(type, name, ...)              \
-    if(j.contains(#name)) {             \
-        name = j.at(#name).get<type>(); \
-    } else {                            \
-        name = __VA_ARGS__;             \
+        LOG_CONTEXT("from_json", warning);
+#define X(type, name, ...)                                                     \
+    if(j.contains(#name)) {                                                    \
+        try {                                                                  \
+            name = j.at(#name).get<type>();                                    \
+        } catch(nlohmann::json::exception const &e) {                          \
+            LOG_WARNING("Ignoring invalid setting '{}': {}", #name, e.what()); \
+            name = __VA_ARGS__;                                                \
+        }                                                                      \
+    } else {                                                                   \
+        name = __VA_ARGS__;                                                    \
     }
         SETTINGS_FIELDS
 #undef X

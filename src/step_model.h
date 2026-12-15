@@ -1,8 +1,5 @@
 //////////////////////////////////////////////////////////////////////
 // STEP model - loaded with OpenCascade
-//
-// OCCT headers stay out of here (they're big), the document itself is
-// hidden behind step_document
 
 #pragma once
 
@@ -18,8 +15,6 @@
 #include "gpu_math.h"
 
 //////////////////////////////////////////////////////////////////////
-
-struct step_document;
 
 // a node in the assembly tree: an assembly or a part (instance)
 
@@ -41,6 +36,14 @@ struct pick_hit
 {
     int part;
     float distance;
+};
+
+struct pick_bvh_node
+{
+    gpu::vec3 bounds_min{};
+    gpu::vec3 bounds_max{};
+    uint32_t first{};    // leaf: offset in step_model::pick_bvh_tris; internal: right child index (left is node + 1)
+    uint32_t count{};    // leaf: triangle count; internal: 0
 };
 
 // a run of triangles (within a part) which all use the same material
@@ -73,7 +76,8 @@ struct step_part
     uint32_t num_edge_vertices{};
     gpu::vec3 bounds_min{};
     gpu::vec3 bounds_max{};
-    bool visible{ true };    // its node and all of the node's ancestors are visible
+    int pick_bvh_root{ -1 };    // root index in step_model::pick_bvh_nodes (-1 for small parts using linear scan)
+    bool visible{ true };       // its node and all of the node's ancestors are visible
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -129,8 +133,6 @@ struct step_model
 {
     std::filesystem::path path;
 
-    std::shared_ptr<step_document> document;
-
     // assembly structure, roots are the free shapes
     std::vector<step_node> nodes;
     std::vector<int> roots;
@@ -157,6 +159,10 @@ struct step_model
 
     // edges (line list)
     std::vector<edge_vertex> edges;
+
+    // acceleration structure for ray picking large parts
+    std::vector<pick_bvh_node> pick_bvh_nodes;
+    std::vector<uint32_t> pick_bvh_tris;    // start offset of each triangle in indices
 
     // the model space position of (0,0,0) in vertices/edges and a radius which encloses everything
     double center[3]{};

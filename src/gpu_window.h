@@ -71,6 +71,11 @@ struct gpu_window
         return true;
     }
 
+    virtual bool is_dragging() const
+    {
+        return false;
+    }
+
     // when idle, how long to wait for an event before doing a frame anyway (-1 = forever)
     virtual int idle_timeout_ms()
     {
@@ -103,9 +108,12 @@ struct gpu_window
 
     SDL_Window *window{};
     window_state_t window_state{};
+    std::string imgui_ini_filename;
     bool window_focused{false};
     bool should_close{false};
     bool init_complete{false};
+    bool sdl_initialized{false};
+    bool imgui_initialized{false};
     float saved_cursor_x{};
     float saved_cursor_y{};
     float relative_mouse_x{};

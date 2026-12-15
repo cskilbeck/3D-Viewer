@@ -24,7 +24,7 @@ set(MSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders_msl")
 
 # depth peeling (transparency) adds some which aren't in vertex/fragment pairs
 set(VERTEX_SHADERS mesh edge grid pbr fullscreen)
-set(FRAGMENT_SHADERS mesh edge grid pbr depth_only peel_depth composite)
+set(FRAGMENT_SHADERS mesh edge grid pbr depth_only alpha_depth peel_depth composite)
 
 set(SHADER_SOURCES "")
 foreach(S ${VERTEX_SHADERS})
@@ -130,9 +130,10 @@ if (APPLE AND NOT CMAKE_CXX_COMPILER MATCHES "^/usr/")
     endif()
 endif()
 
-# Debug: Terminal application (for debug output)
-# Release/RelWithDebInfo: App (with icon, no console etc)
-if (APPLE AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+# Debug (single-config): Terminal application (for debug output)
+# Release/RelWithDebInfo (or multi-config generators like Xcode): App bundle
+get_property(_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if (APPLE AND (_is_multi_config OR NOT CMAKE_BUILD_TYPE STREQUAL "Debug"))
     set(CMAKE_MACOSX_BUNDLE TRUE)
     set(ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/application.icns")
 

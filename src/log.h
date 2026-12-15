@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <format>
 
 #if defined(_WIN32)
@@ -134,6 +135,7 @@ namespace logging
         }
         if(level == log_level_fatal) {
             SAFE_TRAP();
+            std::exit(1);
         }
     }
 

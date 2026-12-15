@@ -15,11 +15,14 @@
 
 #include <Bnd_Box.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Standard_Failure.hxx>
+#include <gp.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt2d.hxx>
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <map>
@@ -98,7 +101,7 @@ namespace
         }
 
         // Collada is converted to meters
-        bool meters = is_one_of({ "gltf", "glb", "dae", "zae", "x3d", "x3db", "ifc", "ifczip" });
+        bool meters = is_one_of({ "gltf", "glb", "vrm", "dae", "zae", "x3d", "x3db", "ifc", "ifczip" });
 
         bool z_up = is_one_of({ "3mf", "off", "amf", "3ds", "ifc", "ifczip", "dxf", "md2", "md3", "md5mesh", "mdl", "mdc", "bsp", "pk3", "smd",
                                 "vta", "iqm", "stl" });
@@ -286,11 +289,11 @@ namespace
                     m.occlusion_texture = add_texture(material, aiTextureType_LIGHTMAP, false);    // glTF occlusion
                 }
                 m.emissive_texture = add_texture(material, aiTextureType_EMISSIVE, true);
-                if(m.emissive_texture >= 0 && emissive.IsBlack()) {
+                if(!gltf && m.emissive_texture >= 0 && emissive.IsBlack()) {
                     m.emissive[0] = m.emissive[1] = m.emissive[2] = emissive_strength;
                 }
 
-                if(m.base_color_texture >= 0 || m.metallic_roughness_texture >= 0 || m.normal_texture >= 0 || m.emissive_texture >= 0) {
+                if(m.base_color_texture >= 0 || m.metallic_roughness_texture >= 0 || m.normal_texture >= 0 || m.occlusion_texture >= 0 || m.emissive_texture >= 0) {
                     model.has_pbr_materials = true;
                 }
 
@@ -306,8 +309,12 @@ namespace
         void add_meshes(aiNode const *node, int node_index, aiMatrix4x4 const &transform)
         {
             aiMatrix3x3 normal_transform = aiMatrix3x3(transform);
-            bool mirrored = normal_transform.Determinant() < 0;
-            normal_transform.Inverse().Transpose();
+            float det = normal_transform.Determinant();
+            bool mirrored = det < 0;
+            bool has_normal_transform = std::abs(det) > 1e-20f;
+            if(has_normal_transform) {
+                normal_transform.Inverse().Transpose();
+            }
 
             builder.begin_part();
 
@@ -333,8 +340,9 @@ namespace
                     aiVector3D p = transform * mesh->mVertices[v];
                     triangulation->SetNode((int)v + 1, gp_Pnt(p.x, p.y, p.z));
                     if(has_normals) {
-                        aiVector3D n = normal_transform * mesh->mNormals[v];
-                        if(n.SquareLength() > 1e-30f) {
+                        aiVector3D n = has_normal_transform ? (normal_transform * mesh->mNormals[v]) : mesh->mNormals[v];
+                        double sq_len = (double)n.x * n.x + (double)n.y * n.y + (double)n.z * n.z;
+                        if(sq_len > gp::Resolution() * gp::Resolution()) {
                             triangulation->SetNormal((int)v + 1, gp_Dir(n.x, n.y, n.z));
                         } else {
                             triangulation->SetNormal((int)v + 1, gp_Dir(0, 0, 1));
@@ -361,7 +369,10 @@ namespace
                 }
                 part_color = color;
 
-                builder.add_triangles(triangulation, gp_Trsf(), false, mirrored, true, color, material_ids[material_index]);
+                // vertices are already transformed into model space, so if the transform was mirrored
+                // and normals have to be generated from the (unflipped) triangle vertices, reverse them
+                bool reverse_normals = !has_normals && mirrored;
+                builder.add_triangles(triangulation, gp_Trsf(), reverse_normals, mirrored, true, color, material_ids[material_index]);
             }
 
             if(builder.end_part(node_index) >= 0 && one_color && part_color.has_value()) {
@@ -465,99 +476,110 @@ std::vector<std::string> assimp_extensions()
 
 load_result load_assimp_model(std::filesystem::path const &path, std::stop_token stop, std::atomic<float> &progress)
 {
-    auto model = std::make_unique<step_model>();
-    model->path = path;
-
-    progress = 0;
-
-    double t = get_time();
-
     std::u8string path_utf8 = path.u8string();
     std::string filename(path_utf8.begin(), path_utf8.end());
 
-    Assimp::Importer importer;
-    importer.SetProgressHandler(new progress_handler(stop, progress));    // the importer owns it
+    try {
+        auto model = std::make_unique<step_model>();
+        model->path = path;
 
-    // just triangles, no points or lines
-    importer.SetPropertyInteger(AI_CONFIG_PP_SBP_REMOVE, aiPrimitiveType_POINT | aiPrimitiveType_LINE);
+        progress = 0;
 
-    // no extra nodes for FBX pivots
-    importer.SetPropertyBool(AI_CONFIG_IMPORT_FBX_PRESERVE_PIVOTS, false);
+        double t = get_time();
 
-    // shared vertices so normals can be made for meshes without them, texture transforms applied to the coordinates
-    unsigned const flags = aiProcess_Triangulate | aiProcess_SortByPType | aiProcess_JoinIdenticalVertices | aiProcess_TransformUVCoords;
+        Assimp::Importer importer;
+        importer.SetProgressHandler(new progress_handler(stop, progress));    // the importer owns it
 
-    aiScene const *scene = importer.ReadFile(filename.c_str(), flags);
-    if(stop.stop_requested()) {
-        return std::unexpected("Cancelled");
-    }
-    if(scene == nullptr || scene->mRootNode == nullptr) {
-        return std::unexpected(std::format("Can't read {}: {}", filename, importer.GetErrorString()));
-    }
+        // just triangles, no points or lines
+        importer.SetPropertyInteger(AI_CONFIG_PP_SBP_REMOVE, aiPrimitiveType_POINT | aiPrimitiveType_LINE);
 
-    model->read_time = get_time() - t;
-    t = get_time();
+        // no extra nodes for FBX pivots
+        importer.SetPropertyBool(AI_CONFIG_IMPORT_FBX_PRESERVE_PIVOTS, false);
 
-    std::string extension = lower_extension(path);
-    format_convention convention = convention_for(extension, scene);
+        // shared vertices so normals can be made for meshes without them, texture transforms applied to the coordinates
+        unsigned const flags = aiProcess_Triangulate | aiProcess_SortByPType | aiProcess_JoinIdenticalVertices | aiProcess_TransformUVCoords;
 
-    // to millimeters, Z up (Y up turns forward (+Z) to -Y, the front of the default view)
-    float s = (float)convention.to_millimeters;
-    aiMatrix4x4 to_model = convention.y_up ? aiMatrix4x4(s, 0, 0, 0, 0, 0, -s, 0, 0, s, 0, 0, 0, 0, 0, 1) : aiMatrix4x4(s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1);
-
-    Bnd_Box bounds;
-    add_bounds(scene, scene->mRootNode, to_model, bounds);
-    if(!bounds.IsVoid()) {
-        bounds.Get(model->extent_min[0], model->extent_min[1], model->extent_min[2], model->extent_max[0], model->extent_max[1], model->extent_max[2]);
-        for(int i = 0; i < 3; ++i) {
-            model->center[i] = (model->extent_min[i] + model->extent_max[i]) * 0.5;
+        aiScene const *scene = importer.ReadFile(filename.c_str(), flags);
+        if(stop.stop_requested()) {
+            return std::unexpected("Cancelled");
         }
-        model->radius = std::max(std::sqrt(bounds.SquareExtent()) * 0.5, 1e-6);
-    }
+        if(scene == nullptr || scene->mRootNode == nullptr) {
+            return std::unexpected(std::format("Can't read {}: {}", filename, importer.GetErrorString()));
+        }
 
-    model->materials.emplace_back();    // the default
+        model->read_time = get_time() - t;
+        t = get_time();
 
-    model_builder builder(*model, gp_XYZ(model->center[0], model->center[1], model->center[2]));
-    assimp_reader reader{ *model, builder, scene, path.parent_path(), extension == "gltf" || extension == "glb", stop };
+        std::string extension = lower_extension(path);
+        format_convention convention = convention_for(extension, scene);
 
-    reader.add_materials();
-    if(reader.material_ids.empty()) {
-        reader.material_ids.push_back(0);
-        reader.material_colors.push_back(model_builder::default_color);
-    }
+        // to millimeters, Z up (Y up turns forward (+Z) to -Y, the front of the default view)
+        float s = (float)convention.to_millimeters;
+        aiMatrix4x4 to_model =
+            convention.y_up ? aiMatrix4x4(s, 0, 0, 0, 0, 0, -s, 0, 0, s, 0, 0, 0, 0, 0, 1) : aiMatrix4x4(s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1);
 
-    // the root node is usually just a container, its children are the top of the tree
-    aiNode const *root = scene->mRootNode;
-    if(root->mNumMeshes == 0 && root->mNumChildren != 0) {
-        aiMatrix4x4 root_transform = to_model * root->mTransformation;
-        for(unsigned i = 0; i < root->mNumChildren; ++i) {
-            if(has_meshes(root->mChildren[i])) {
-                model->roots.push_back(reader.add_node(root->mChildren[i], -1, root_transform));
+        Bnd_Box bounds;
+        add_bounds(scene, scene->mRootNode, to_model, bounds);
+        if(!bounds.IsVoid()) {
+            bounds.Get(model->extent_min[0], model->extent_min[1], model->extent_min[2], model->extent_max[0], model->extent_max[1], model->extent_max[2]);
+            for(int i = 0; i < 3; ++i) {
+                model->center[i] = (model->extent_min[i] + model->extent_max[i]) * 0.5;
             }
+            model->radius = std::max(std::sqrt(bounds.SquareExtent()) * 0.5, 1e-6);
         }
-    } else {
-        model->roots.push_back(reader.add_node(root, -1, to_model));
+
+        model->materials.emplace_back();    // the default
+
+        model_builder builder(*model, gp_XYZ(model->center[0], model->center[1], model->center[2]));
+        bool is_gltf = extension == "gltf" || extension == "glb" || extension == "vrm";
+        assimp_reader reader{ *model, builder, scene, path.parent_path(), is_gltf, stop };
+
+        reader.add_materials();
+        if(reader.material_ids.empty()) {
+            reader.material_ids.push_back(0);
+            reader.material_colors.push_back(model_builder::default_color);
+        }
+
+        // the root node is usually just a container, its children are the top of the tree
+        aiNode const *root = scene->mRootNode;
+        if(root->mNumMeshes == 0 && root->mNumChildren != 0) {
+            aiMatrix4x4 root_transform = to_model * root->mTransformation;
+            for(unsigned i = 0; i < root->mNumChildren; ++i) {
+                if(has_meshes(root->mChildren[i])) {
+                    model->roots.push_back(reader.add_node(root->mChildren[i], -1, root_transform));
+                }
+            }
+        } else {
+            model->roots.push_back(reader.add_node(root, -1, to_model));
+        }
+        builder.finish();
+
+        if(stop.stop_requested()) {
+            return std::unexpected("Cancelled");
+        }
+
+        model->mesh_time = get_time() - t;
+
+        progress = 1;
+
+        LOG_INFO("Loaded {} with Assimp: {} meshes, {} triangles ({} transparent), {} edge segments, {} materials, {} textures (read {:.2f}s, build {:.2f}s)",
+                 filename,
+                 model->num_faces,
+                 model->num_triangles,
+                 (model->indices.size() - model->num_opaque_indices) / 3,
+                 model->edges.size() / 2,
+                 model->materials.size(),
+                 model->textures.size(),
+                 model->read_time,
+                 model->mesh_time);
+
+        return model;
+    } catch(Standard_Failure const &e) {
+        char const *msg = e.GetMessageString();
+        return std::unexpected(std::format("Can't read {}: {}", filename, (msg != nullptr && msg[0] != '\0') ? msg : "OpenCascade error"));
+    } catch(std::exception const &e) {
+        return std::unexpected(std::format("Can't read {}: {}", filename, e.what()));
+    } catch(...) {
+        return std::unexpected(std::format("Can't read {}: unexpected error", filename));
     }
-    builder.finish();
-
-    if(stop.stop_requested()) {
-        return std::unexpected("Cancelled");
-    }
-
-    model->mesh_time = get_time() - t;
-
-    progress = 1;
-
-    LOG_INFO("Loaded {} with Assimp: {} meshes, {} triangles ({} transparent), {} edge segments, {} materials, {} textures (read {:.2f}s, build {:.2f}s)",
-             filename,
-             model->num_faces,
-             model->num_triangles,
-             (model->indices.size() - model->num_opaque_indices) / 3,
-             model->edges.size() / 2,
-             model->materials.size(),
-             model->textures.size(),
-             model->read_time,
-             model->mesh_time);
-
-    return model;
 }
