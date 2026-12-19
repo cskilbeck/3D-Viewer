@@ -5,6 +5,24 @@ namespace ui_menu
 {
     namespace
     {
+        // Paint a color swatch at the right hand end of the last item. It's only decoration so it
+        // goes straight into the draw list, the menu item handles the input and the layout
+
+        void draw_item_swatch(std::array<float, 3> const &color)
+        {
+            ImGuiStyle const &style = ImGui::GetStyle();
+            ImVec2 const item_min = ImGui::GetItemRectMin();
+            ImVec2 const item_max = ImGui::GetItemRectMax();
+            float const size = ImGui::GetFontSize();
+            ImVec2 const min(item_max.x - style.ItemSpacing.x * 0.5f - size, (item_min.y + item_max.y - size) * 0.5f);
+            ImVec2 const max(min.x + size, min.y + size);
+            ImDrawList *draw_list = ImGui::GetWindowDrawList();
+            draw_list->AddRectFilled(min, max, ImGui::GetColorU32(ImVec4(color[0], color[1], color[2], 1.0f)), style.FrameRounding);
+            draw_list->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), style.FrameRounding);
+        }
+
+        //////////////////////////////////////////////////////////////////////
+
         void render_imgui_items(std::vector<item> const &items, std::function<void(int)> const &on_command)
         {
             for(size_t i = 0; i < items.size(); ++i) {
@@ -24,34 +42,16 @@ namespace ui_menu
                     break;
 
                 case item_kind::action:
+                    if(ImGui::MenuItem(it.label.c_str(), it.shortcut.empty() ? nullptr : it.shortcut.c_str(), false, it.enabled)) {
+                        if(it.id > 0 && on_command) {
+                            on_command(it.id);
+                        }
+                    }
+                    if(!it.tooltip.empty()) {
+                        ImGui::SetItemTooltip("%s", it.tooltip.c_str());
+                    }
                     if(it.has_color) {
-                        ImVec2 pos = ImGui::GetCursorScreenPos();
-                        if(ImGui::MenuItem(it.label.c_str(), it.shortcut.empty() ? nullptr : it.shortcut.c_str(), false, it.enabled)) {
-                            if(it.id > 0 && on_command) {
-                                on_command(it.id);
-                            }
-                        }
-                        if(!it.tooltip.empty()) {
-                            ImGui::SetItemTooltip("%s", it.tooltip.c_str());
-                        }
-                        float box_size = ImGui::GetFontSize();
-                        float pos_x = pos.x + ImGui::GetItemRectSize().x - box_size - ImGui::GetStyle().ItemSpacing.x;
-                        ImVec2 saved_pos = ImGui::GetCursorScreenPos();
-                        ImGui::SetCursorScreenPos(ImVec2(pos_x, pos.y));
-                        ImGui::ColorButton("##color_swatch",
-                                           { it.color[0], it.color[1], it.color[2], 1.0f },
-                                           ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-                                           ImVec2(box_size, box_size));
-                        ImGui::SetCursorScreenPos(saved_pos);
-                    } else {
-                        if(ImGui::MenuItem(it.label.c_str(), it.shortcut.empty() ? nullptr : it.shortcut.c_str(), false, it.enabled)) {
-                            if(it.id > 0 && on_command) {
-                                on_command(it.id);
-                            }
-                        }
-                        if(!it.tooltip.empty()) {
-                            ImGui::SetItemTooltip("%s", it.tooltip.c_str());
-                        }
+                        draw_item_swatch(it.color);
                     }
                     break;
 
