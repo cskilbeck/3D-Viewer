@@ -68,7 +68,7 @@ namespace
     {
         float color[4];
         float lines[4];
-        float fade[4];
+        float offsets[model_renderer::draw_params::grid_levels * 2];
     };
 
     struct grid_vertex
@@ -1464,7 +1464,7 @@ void model_renderer::render(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swapchain
             grid_fragment_uniforms grid_fragment_data{};
             std::copy(params.grid_color, params.grid_color + 4, grid_fragment_data.color);
             std::copy(params.grid_lines, params.grid_lines + 4, grid_fragment_data.lines);
-            std::copy(params.grid_fade, params.grid_fade + 4, grid_fragment_data.fade);
+            std::copy(&params.grid_offsets[0][0], &params.grid_offsets[0][0] + draw_params::grid_levels * 2, grid_fragment_data.offsets);
             SDL_BindGPUGraphicsPipeline(pass, grid_pipeline);
             SDL_PushGPUVertexUniformData(cmd, 0, &grid_vertex_data, sizeof(grid_vertex_data));
             SDL_PushGPUFragmentUniformData(cmd, 0, &grid_fragment_data, sizeof(grid_fragment_data));

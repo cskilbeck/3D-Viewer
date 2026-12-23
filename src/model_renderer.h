@@ -92,12 +92,13 @@ struct model_renderer
         int transparency;    // transparency_mode
         int peel_layers;     // for transparency_peeled
 
-        // grid on the XY plane
+        // grid on the XY plane, the shader picks the spacing (level 0 * a power of 10) to suit the zoom
+        static constexpr int grid_levels = 12;    // must match the grid shader
         bool show_grid;
         float grid_plane[4];    // xy = middle of the square it's drawn on, z = height of the plane, w = half size of the square
         float grid_color[4];
-        float grid_lines[4];    // x = spacing, yz = offset so lines land on multiples of spacing in file coordinates
-        float grid_fade[4];     // xy = middle, z = radius where it's faded out
+        float grid_lines[4];                     // x = spacing of level 0, y = biggest minor cell in pixels, z = radius where it's faded out
+        float grid_offsets[grid_levels][2];    // where the lines are for each level (spacing * 10^level), in cells, so they land on multiples of the spacing in file coordinates
 
         bool show_axes;
     };

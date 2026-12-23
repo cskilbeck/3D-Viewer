@@ -79,7 +79,7 @@ Mesh formats have no CAD edges, so the sharp ones (where the surface bends by mo
 | Wheel | Zoom |
 | F / Fit button | Fit the selection (or the whole model) in the view |
 | E / Edges checkbox | Toggle edges |
-| G / Grid checkbox | Grid on the XY plane |
+| G / Grid checkbox | Grid on the XY plane, its spacing adapts to the zoom |
 | X / Axes checkbox | X/Y/Z axes through the origin |
 | Space | Reset view (isometric, whole model) |
 | I | Isolate the selection (hide everything else) / Unisolate (show everything) |

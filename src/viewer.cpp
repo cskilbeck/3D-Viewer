@@ -1240,35 +1240,11 @@ void viewer::settings_ui()
             ImGui::SetItemTooltip("Grid on the XY plane");
 
             row("Spacing");
-            {
-                // the slider snaps to 1, 2, 5, 10, 20, 50... the box takes anything
-                static float const nice_spacings[] = { 0.01f, 0.02f, 0.05f, 0.1f, 0.2f, 0.5f, 1.0f,  2.0f,   5.0f,   10.0f,
-                                                       20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f };
-                int const num_spacings = (int)std::size(nice_spacings);
-
-                // nearest (in log terms) to the current value
-                float safe_spacing = std::clamp(settings.grid_spacing, 0.001f, 100000.0f);
-                int index = 0;
-                for(int i = 1; i < num_spacings; ++i) {
-                    if(std::abs(std::log(nice_spacings[i] / safe_spacing)) < std::abs(std::log(nice_spacings[index] / safe_spacing))) {
-                        index = i;
-                    }
-                }
-
-                float const box_width = ImGui::GetFontSize() * 4;
-                ImGui::SetNextItemWidth(control_width - box_width - ImGui::GetStyle().ItemInnerSpacing.x);
-                std::string label = std::format("{:g}", nice_spacings[index]);
-                if(ImGui::SliderInt("##spacing_slider", &index, 0, num_spacings - 1, label.c_str(), ImGuiSliderFlags_AlwaysClamp)) {
-                    settings.grid_spacing = nice_spacings[index];
-                }
-                ImGui::SetItemTooltip("Distance between grid lines (every 10th line is stronger)");
-                ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
-                ImGui::SetNextItemWidth(box_width);
-                if(ImGui::InputFloat("##spacing", &settings.grid_spacing, 0, 0, "%g")) {
-                    settings.grid_spacing = std::clamp(settings.grid_spacing, 0.001f, 100000.0f);
-                }
-                ImGui::SetItemTooltip("Any spacing (e.g. 2.54 for 0.1\")");
+            if(ImGui::InputFloat("##spacing", &settings.grid_spacing, 0, 0, "%g")) {
+                settings.grid_spacing = std::clamp(settings.grid_spacing, 0.001f, 100000.0f);
             }
+            ImGui::SetItemTooltip("Lines are this far apart times a power of 10 which suits the zoom, every 10th one is stronger\n"
+                                  "e.g. 1 for millimeters, centimeters, meters... or 2.54 for 0.1\" in a model in millimeters");
 
             row("Color");
             ImGui::ColorEdit4("##grid_color", (float *)settings.grid_color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf);
@@ -1888,19 +1864,34 @@ void viewer::gpu_render()
     params.show_grid = settings.show_grid && model != nullptr;
     params.show_axes = settings.show_axes && model != nullptr;
     if(params.show_grid) {
-        double spacing = std::max((double)settings.grid_spacing, 1e-6);
         float plane_z = (float)-model->center[2];
-        float grid_params[4][4] = {
-            { cam.target.x, cam.target.y, plane_z, grid_radius },
-            { settings.grid_color.r, settings.grid_color.g, settings.grid_color.b, settings.grid_color.a },
-            // offset so the lines land on multiples of the spacing in file coordinates (mod 10 so it stays small)
-            { (float)spacing, (float)std::fmod(model->center[0], spacing * 10), (float)std::fmod(model->center[1], spacing * 10), 0 },
-            { cam.target.x, cam.target.y, grid_radius, 0 },
-        };
-        std::copy(grid_params[0], grid_params[0] + 4, params.grid_plane);
-        std::copy(grid_params[1], grid_params[1] + 4, params.grid_color);
-        std::copy(grid_params[2], grid_params[2] + 4, params.grid_lines);
-        std::copy(grid_params[3], grid_params[3] + 4, params.grid_fade);
+        float grid_plane[4] = { cam.target.x, cam.target.y, plane_z, grid_radius };
+        std::copy(grid_plane, grid_plane + 4, params.grid_plane);
+        std::copy((float const *)settings.grid_color, (float const *)settings.grid_color + 4, params.grid_color);
+
+        // minor cells are at most this many pixels across, then they get 10 times smaller
+        double const max_cell_pixels = 100.0 * scale_y;
+
+        // the levels go from a few finer than suits the camera target (nearer parts of the plane
+        // in perspective) to quite a few coarser (further away), the shader clamps to them
+        double spacing = std::max((double)settings.grid_spacing, 1e-6);
+        double pixel_size = 2.0 * cam.half_height() / std::max(vp.h, 1.0f);
+        int target_level = (int)std::floor(std::log10(std::max(pixel_size * max_cell_pixels / spacing, 1e-30)));
+        double level0_spacing = spacing * std::pow(10.0, target_level - 4);
+        params.grid_lines[0] = (float)level0_spacing;
+        params.grid_lines[1] = (float)max_cell_pixels;
+        params.grid_lines[2] = grid_radius;
+        params.grid_lines[3] = 0;
+
+        // the shader works relative to the middle of the grid (the camera target), so where the lines
+        // are in cells is worked out here in double precision for when the model is far from the origin
+        double middle_x = model->center[0] + cam.target.x;
+        double middle_y = model->center[1] + cam.target.y;
+        for(int i = 0; i < model_renderer::draw_params::grid_levels; ++i) {
+            double level_spacing = level0_spacing * std::pow(10.0, i);
+            params.grid_offsets[i][0] = (float)(middle_x / level_spacing - std::floor(middle_x / level_spacing));
+            params.grid_offsets[i][1] = (float)(middle_y / level_spacing - std::floor(middle_y / level_spacing));
+        }
     }
 
     renderer.render(gpu_cmd, gpu_swapchain_texture, sw_w, sw_h, params);

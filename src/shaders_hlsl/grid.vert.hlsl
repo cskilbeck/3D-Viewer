@@ -15,7 +15,7 @@ struct VSInput
 struct VSOutput
 {
     float4 pos : SV_Position;
-    float2 plane_pos : TEXCOORD0;
+    float2 plane_pos : TEXCOORD0;    // relative to the middle of the square
 };
 
 VSOutput main(VSInput input)
@@ -23,6 +23,6 @@ VSOutput main(VSInput input)
     VSOutput output;
     float2 xy = plane.xy + input.corner * plane.w;
     output.pos = mul(projection, mul(view, float4(xy, plane.z, 1.0f)));
-    output.plane_pos = xy;
+    output.plane_pos = input.corner * plane.w;
     return output;
 }
